@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/jpeg" href="/billipop_logo.jpg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BilliPoP - Every Bill A Little Easier</title>
+    <script>
+      // Instant URL normalizer: converts direct paths like /spicyfood into /#/spicyfood
+      (function() {
+        var p = window.location.pathname;
+        if (p && p !== '/' && !window.location.hash) {
+          var clean = p.replace(/^\/+|\/+$/g, '');
+          if (clean && !clean.includes('.') && !clean.startsWith('api') && !clean.startsWith('assets')) {
+            window.location.replace(window.location.origin + '/#/' + clean + window.location.search);
+          }
+        }
+      })();
+    </script>
+    <script>
+      // Essential polyfills for Android 11 / POS terminals (Chromium 80-87)
+      if (!Object.hasOwn) {
+        Object.hasOwn = function(object, property) {
+          return Object.prototype.hasOwnProperty.call(object, property);
+        };
+      }
+      if (!String.prototype.replaceAll) {
+        String.prototype.replaceAll = function(target, replacement) {
+          if (Object.prototype.toString.call(target).toLowerCase() === '[object regexp]') {
+            return this.replace(target, replacement);
+          }
+          return this.replace(new RegExp(target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), replacement);
+        };
+      }
+      if (!Promise.any) {
+        Promise.any = function(promises) {
+          return new Promise(function(resolve, reject) {
+            var errors = [];
+            var items = Array.from(promises || []);
+            var count = items.length;
+            if (!count) return reject(new Error('All promises were rejected'));
+            items.forEach(function(p, i) {
+              Promise.resolve(p).then(resolve).catch(function(err) {
+                errors[i] = err;
+                count--;
+                if (count === 0) reject(new Error('All promises were rejected'));
+              });
+            });
+          });
+        };
+      }
+      // Safety error catcher: ensure blank white screen never occurs silently
+      window.addEventListener('error', function(e) {
+        console.error('BilliPoP Startup Exception:', e.error || e.message);
+        var r = document.getElementById('root');
+        if (r && (!r.innerHTML || r.innerHTML.trim() === '')) {
+          var d = document.getElementById('bp-error-log');
+          if (!d) {
+            d = document.createElement('div');
+            d.id = 'bp-error-log';
+            d.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:#fff7ed;color:#9a3412;padding:24px;font-family:sans-serif;z-index:99999;overflow:auto;';
+            d.innerHTML = '<h3 style="margin-top:0;color:#c2410c;">BilliPoP Startup Notice</h3><p>An issue occurred during app startup on this device:</p><pre style="background:#ffedd5;padding:12px;border-radius:6px;white-space:pre-wrap;font-size:12px;">' + (e.message || 'Unknown error') + '</pre><p style="font-size:12px;color:#7c2d12;">Device: ' + navigator.userAgent + '</p><button onclick="window.location.reload()" style="background:#ea580c;color:white;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;">Retry</button>';
+            document.body.appendChild(d);
+          }
+        }
+      });
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

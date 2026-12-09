@@ -1,0 +1,445 @@
+body {
+  margin: 0;
+  padding: 0;
+  font-family: system-ui, -apple-system, sans-serif;
+}
+* {
+  box-sizing: border-box;
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 10px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+/* ==========================================================================
+   Responsive Sidebar & Mobile Drawer Styles (Tablet & Mobile "Tab Model")
+   ========================================================================== */
+
+.app-sidebar {
+  width: 250px;
+  background-color: white;
+  box-shadow: 4px 0 15px rgba(0, 0, 0, 0.05);
+  color: #374151;
+  display: flex;
+  flex-direction: column;
+  z-index: 50;
+  flex-shrink: 0;
+  transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.28s ease;
+}
+
+/* Desktop: persistent sidebar */
+@media (min-width: 1024px) {
+  .app-sidebar {
+    position: relative;
+    transform: none !important;
+  }
+  .hamburger-btn {
+    display: none !important;
+  }
+  .sidebar-close-btn {
+    display: none !important;
+  }
+  .mobile-sidebar-backdrop {
+    display: none !important;
+  }
+}
+
+/* Tablet & Mobile (< 1024px): Off-canvas slide-out Drawer */
+@media (max-width: 1023px) {
+  .app-sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 280px;
+    max-width: 82vw;
+    height: 100vh;
+    z-index: 1000;
+    transform: translateX(-100%);
+    box-shadow: 12px 0 35px rgba(15, 23, 42, 0.2);
+  }
+
+  .app-sidebar.open {
+    transform: translateX(0);
+  }
+
+  .hamburger-btn {
+    display: flex !important;
+  }
+
+  .sidebar-close-btn {
+    display: flex !important;
+  }
+
+  .mobile-sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    background-color: rgba(15, 23, 42, 0.45);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    z-index: 998;
+    animation: fadeInBackdrop 0.2s ease-out;
+  }
+}
+
+@keyframes fadeInBackdrop {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Hamburger Button */
+.hamburger-btn {
+  align-items: center;
+  justify-content: center;
+  background: white;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  width: 42px;
+  height: 42px;
+  cursor: pointer;
+  color: #1e293b;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
+  transition: all 0.15s ease;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.hamburger-btn:hover {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+  transform: translateY(-1px);
+}
+
+.hamburger-btn:active {
+  transform: translateY(0);
+}
+
+/* Sidebar Close Button */
+.sidebar-close-btn {
+  align-items: center;
+  justify-content: center;
+  background: #f1f5f9;
+  border: none;
+  border-radius: 8px;
+  width: 34px;
+  height: 34px;
+  cursor: pointer;
+  color: #64748b;
+  transition: all 0.15s ease;
+}
+
+.sidebar-close-btn:hover {
+  background-color: #fee2e2;
+  color: #ef4444;
+}
+
+/* ==========================================================================
+   Responsive Top Header Bar
+   ========================================================================== */
+
+.app-header {
+  height: 76px;
+  background-color: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 1.5rem;
+  box-sizing: border-box;
+  position: relative;
+  z-index: 40;
+  gap: 0.75rem;
+}
+
+@media (max-width: 1023px) {
+  .header-date-pill {
+    display: none !important;
+  }
+  .header-search-pill {
+    max-width: 220px !important;
+  }
+}
+
+@media (max-width: 768px) {
+  .app-header {
+    height: 64px;
+    padding: 0 0.75rem;
+  }
+  .header-search-pill {
+    display: none !important;
+  }
+}
+
+@media (max-width: 480px) {
+  .app-header {
+    height: 58px;
+    padding: 0 0.5rem;
+  }
+  .header-company-pill {
+    padding: 0.35rem 0.65rem !important;
+    gap: 0.4rem !important;
+  }
+  .header-company-name {
+    font-size: 0.85rem !important;
+    display: inline-block !important;
+  }
+  .header-profile-pill {
+    padding: 0.2rem 0.45rem !important;
+    gap: 0.4rem !important;
+  }
+  .header-user-info {
+    max-width: 80px !important;
+  }
+}
+
+/* ==========================================================================
+   Persistent Global Orders & Back Navigation Buttons in Header
+   ========================================================================== */
+
+/* ==========================================================================
+   Persistent Floating Action Button (FAB) at Bottom Right
+   ========================================================================== */
+
+.floating-orders-fab {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #ff8a3d, #e57627 60%, #c45b16 100%);
+  border: 2px solid #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(229, 118, 39, 0.42), 0 2px 6px rgba(0, 0, 0, 0.12);
+  transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.25s ease;
+  z-index: 999;
+  user-select: none;
+  outline: none;
+  padding: 0;
+  animation: fabFloatUpDown 2.4s ease-in-out infinite;
+}
+
+.floating-orders-fab:hover {
+  animation-play-state: paused;
+  transform: translateY(-10px) scale(1.08);
+  box-shadow: 0 18px 30px rgba(229, 118, 39, 0.55), 0 8px 14px rgba(0, 0, 0, 0.16);
+}
+
+.floating-orders-fab:active {
+  transform: translateY(-4px) scale(0.96);
+  box-shadow: 0 8px 16px rgba(229, 118, 39, 0.4);
+}
+
+/* Smooth up and down floating animation */
+@keyframes fabFloatUpDown {
+  0%, 100% {
+    transform: translateY(0);
+    box-shadow: 0 6px 18px rgba(229, 118, 39, 0.42), 0 2px 6px rgba(0, 0, 0, 0.12);
+  }
+  50% {
+    transform: translateY(-9px);
+    box-shadow: 0 16px 26px rgba(229, 118, 39, 0.48), 0 6px 10px rgba(0, 0, 0, 0.14);
+  }
+}
+
+/* Bold white letter "P" in center of the button */
+.fab-letter-p {
+  color: #ffffff;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 1.35rem;
+  font-weight: 900;
+  line-height: 1;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  position: relative;
+  z-index: 2;
+  transform: translateY(-0.5px);
+  user-select: none;
+}
+
+@media (max-width: 640px) {
+  .floating-orders-fab {
+    bottom: 18px;
+    right: 18px;
+    width: 42px;
+    height: 42px;
+  }
+  .fab-letter-p {
+    font-size: 1.15rem;
+  }
+}
+
+.header-back-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background-color: #ffffff;
+  color: #334155;
+  padding: 0.45rem 0.95rem;
+  border-radius: 9999px;
+  border: 1.5px solid #e2e8f0;
+  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.06), 0 2px 4px -1px rgba(0, 0, 0, 0.04);
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.18s cubic-bezier(0.4, 0, 0.2, 1);
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.header-back-pill:hover {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+  color: #0f172a;
+  transform: translateY(-1px);
+}
+
+.header-back-pill:active {
+  transform: translateY(0);
+}
+
+@media (max-width: 640px) {
+  .header-back-to-dest {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .header-orders-circle-btn {
+    width: 38px !important;
+    height: 38px !important;
+  }
+  .header-back-pill {
+    padding: 0.35rem 0.75rem !important;
+    font-size: 0.8rem !important;
+    gap: 0.35rem !important;
+  }
+}
+
+/* ==========================================================================
+   Responsive Content Area
+   ========================================================================== */
+
+.app-main-content {
+  flex: 1;
+  padding: 2rem;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+@media (max-width: 1023px) {
+  .app-main-content {
+    padding: 1.25rem;
+  }
+}
+
+@media (max-width: 640px) {
+  .app-main-content {
+    padding: 0.75rem;
+  }
+}
+
+/* ==========================================================================
+   Universal Responsive Table & Grid Utilities
+   ========================================================================== */
+
+.table-responsive {
+  width: 100%;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch !important;
+  display: block;
+}
+
+.table-responsive::-webkit-scrollbar {
+  height: 6px;
+}
+
+.table-responsive::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+@media (max-width: 1023px) {
+  .pos-container {
+    flex-direction: column !important;
+  }
+  .pos-cart-sidebar {
+    width: 100% !important;
+    position: static !important;
+    max-height: none !important;
+    top: auto !important;
+  }
+  .grid-2col-responsive {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+/* Login Page Branding Responsiveness */
+@media (max-width: 900px) {
+  .login-branding-panel {
+    display: none !important;
+  }
+  .login-form-container {
+    padding: 1.5rem !important;
+  }
+  .mobile-only-logo {
+    display: flex !important;
+  }
+}
+
+/* Floating Mobile Order / Cart Bar */
+.mobile-floating-cart-bar {
+  display: none;
+}
+
+@media (max-width: 1023px) {
+  .mobile-floating-cart-bar {
+    display: flex;
+    position: fixed;
+    bottom: 16px;
+    left: 16px;
+    right: 16px;
+    background: white;
+    border-radius: 16px;
+    padding: 0.85rem 1.25rem;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.22);
+    border: 1px solid #e2e8f0;
+    z-index: 900;
+    align-items: center;
+    justify-content: space-between;
+    animation: slideUpMobile 0.25s ease-out;
+  }
+}
+
+@keyframes slideUpMobile {
+  from {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}

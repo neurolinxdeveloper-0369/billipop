@@ -1,0 +1,7 @@
+*.apk
+!BilliPoP.apk
+.gradle
+node_modules/
+package.json
+package-lock.json
+

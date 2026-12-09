@@ -1,0 +1,60 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: billipop_postgres
+    environment:
+      POSTGRES_USER: billipop
+      POSTGRES_PASSWORD: ${BILLIPOP_DB_PASSWORD:?Set BILLIPOP_DB_PASSWORD}
+      POSTGRES_DB: billipop_db
+    ports:
+      - "5438:5432"
+    volumes:
+      - billipop_pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: billipop_redis
+    ports:
+      - "6385:6379"
+    volumes:
+      - billipop_redis_data:/data
+    restart: unless-stopped
+
+  emqx:
+    image: emqx:5
+    container_name: billipop_emqx
+    ports:
+      - "1886:1883"
+      - "8886:8883"
+      - "8084:8083"
+      - "18086:18083"
+    restart: unless-stopped
+
+  billipop_api:
+    image: ghcr.io/arjun2031/billipop-api:latest
+    container_name: billipop_api
+    environment:
+      - SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/billipop_db
+      - SPRING_DATASOURCE_USERNAME=billipop
+      - SPRING_DATASOURCE_PASSWORD=${BILLIPOP_DB_PASSWORD:?Set BILLIPOP_DB_PASSWORD}
+    depends_on:
+      - db
+      - redis
+    ports:
+      - "8089:8080"
+    restart: unless-stopped
+
+  billipop_frontend:
+    image: ghcr.io/arjun2031/billipop-frontend:latest
+    container_name: billipop_frontend
+    ports:
+      - "8086:80"
+    restart: unless-stopped
+
+volumes:
+  billipop_pgdata:
+  billipop_redis_data:
+

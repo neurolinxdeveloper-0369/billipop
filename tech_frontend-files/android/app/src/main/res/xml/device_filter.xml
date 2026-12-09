@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB Printer Class (Class 7) -->
+    <usb-device class="7" />
+
+    <!-- iMin M2 Max and iMin Hardware Thermal Printer USB IDs -->
+    <usb-device vendor-id="1305" product-id="8211" />
+    <usb-device vendor-id="1305" product-id="8213" />
+    <usb-device vendor-id="1155" product-id="30016" />
+    <usb-device vendor-id="10473" product-id="653" />
+    <usb-device vendor-id="14569" product-id="4749" />
+    <usb-device vendor-id="14569" product-id="4750" />
+    <usb-device vendor-id="1504" product-id="5889" />
+    <usb-device vendor-id="44953" product-id="32771" />
+</resources>
