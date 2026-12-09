@@ -7,10 +7,9 @@ import {
   isThisMonthIST,
   formatISTReceiptDateTime,
   isEligibleRevenueOrder,
+  salesReportingDate,
   getISTDateString,
   getTodayISTDateString,
-  isUnwantedTestOrder,
-  purgeUnwantedOrdersFromStorage
 } from '../../utils/dateUtils';
 
 export default function Reports() {
@@ -18,6 +17,7 @@ export default function Reports() {
   const [productionLogs, setProductionLogs] = useState<any[]>([]);
   const [ingredients, setIngredients] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [salesUnavailable, setSalesUnavailable] = useState(false);
   const [reportType, setReportType] = useState('sales_summary');
   const [dateRange, setDateRange] = useState('this_month');
   const [selectedCustomDate, setSelectedCustomDate] = useState('');
@@ -123,9 +123,13 @@ export default function Reports() {
   
   const fetchOrders = () => {
     setIsLoading(true);
-    purgeUnwantedOrdersFromStorage();
     Promise.all([
-      apiFetch('/api/pos/orders/all').then(res => res.ok ? res.json() : []).catch(() => []),
+      apiFetch('/api/pos/orders/all').then(async response => {
+        if (!response.ok) throw new Error('Sales unavailable');
+        const rows = await response.json();
+        if (!Array.isArray(rows)) throw new Error('Invalid sales response');
+        return rows;
+      }),
       apiFetch('/api/settings').then(res => res.ok ? res.json() : null).catch(() => null),
       apiFetch('/api/pos/tables').then(res => res.ok ? res.json() : []).catch(() => []),
       Promise.resolve([]),
@@ -146,43 +150,22 @@ export default function Reports() {
           setIngredients(ingData);
         }
 
-        const filteredServerData = Array.isArray(data)
-          ? data.filter((o: any) => !isUnwantedTestOrder(o))
-          : [];
-
-        const allOrders: any[] = [...filteredServerData];
-        try {
-          const cached = localStorage.getItem('pos_recent_orders');
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed)) {
-              const cleaned = parsed.filter((loc: any) => !isUnwantedTestOrder(loc));
-              localStorage.setItem('pos_recent_orders', JSON.stringify(cleaned));
-              cleaned.forEach((loc: any) => {
-                if (!allOrders.some((o: any) => o.orderNumber === loc.orderNumber || o.id === loc.id)) {
-                  allOrders.push(loc);
-                }
-              });
-            }
-          }
-        } catch {}
-
-        const normalizedOrders = allOrders.map((ord: any) => {
+        const normalizedOrders = data.map((ord: any) => {
           const resolved = resolveOrderTableName(ord, currentTables);
           return {
             ...ord,
             tableName: resolved || ord.tableName || null
           };
         });
-
-        setOrders(normalizedOrders.filter((o: any) => isEligibleRevenueOrder(o) && !isUnwantedTestOrder(o)));
+        setOrders(normalizedOrders);
+        setSalesUnavailable(false);
         if (sets) {
           setSettings(sets);
           try { localStorage.setItem('pos_store_settings', JSON.stringify(sets)); } catch {}
         }
         setIsLoading(false);
       })
-      .catch(e => { console.error(e); setIsLoading(false); });
+      .catch(() => { setSalesUnavailable(true); setIsLoading(false); });
   };
 
   const handlePrint = (order: any) => {
@@ -480,11 +463,10 @@ export default function Reports() {
   }, []);
 
   // Filter orders by date range in Asia/Kolkata (IST)
-  const safeOrders = Array.isArray(orders) ? orders.filter(o => !isUnwantedTestOrder(o)) : [];
-  const filteredOrders = safeOrders.filter(o => {
-    const orderDate = o.isoDate || o.createdAt;
+  const safeOrders = Array.isArray(orders) ? orders : [];
+  const periodOrders = safeOrders.filter(o => {
+    const orderDate = salesReportingDate(o);
     if (!orderDate) return false;
-    if (!isEligibleRevenueOrder(o)) return false;
     
     if (dateRange === 'today') {
       return isTodayIST(orderDate);
@@ -499,6 +481,13 @@ export default function Reports() {
     }
     return true; // all_time
   });
+
+  const filteredOrders = periodOrders.filter(isEligibleRevenueOrder);
+  const excludedSales = {
+    unpaid: periodOrders.filter(order => order.salesStatus === 'UNPAID').length,
+    refunded: periodOrders.filter(order => order.salesStatus === 'REFUNDED').length,
+    unavailable: periodOrders.filter(order => !order.salesStatus || order.salesStatus === 'UNAVAILABLE').length,
+  };
 
   const filteredProductionLogs = (Array.isArray(productionLogs) ? productionLogs : []).filter(p => {
     if (!p.createdAt) return true;
@@ -563,14 +552,17 @@ export default function Reports() {
   const totalFilteredRevenue = filteredOrders.reduce((sum, o) => sum + (Number(o.totalAmount) || 0), 0);
 
   const exportToCSV = () => {
-    let csvContent = "data:text/csv;charset=utf-8,";
+    if (salesUnavailable || isLoading) return;
+    let csvContent = "";
+    const csvRow = (values: unknown[]) => values.map(value => '"' + String(value ?? '').replace(/"/g, '""') + '"').join(',') + '\n';
     
     if (reportType === 'sales_summary') {
-      csvContent += "Order No,Table No,Date,Type,Payment,Subtotal,Tax,Total\n";
+      csvContent += "Order No,Table No,Settlement Date (IST),Type,Payment,Subtotal,Tax,Total\n";
       filteredOrders.forEach(o => {
         const subtotal = o.totalAmount - (o.taxApplied || 0);
         const tbl = o.tableName || resolveOrderTableName(o, tables) || '—';
-        csvContent += `${o.orderNumber},${tbl},${formatISTReceiptDateTime(o.isoDate || o.createdAt)},${o.orderType},${o.paymentMethod},${subtotal.toFixed(2)},${(o.taxApplied || 0).toFixed(2)},${o.totalAmount.toFixed(2)}\n`;
+        csvContent += csvRow([o.orderNumber, tbl, formatISTReceiptDateTime(salesReportingDate(o)), o.orderType,
+          o.paymentMethod, subtotal.toFixed(2), (o.taxApplied || 0).toFixed(2), o.totalAmount.toFixed(2)]);
       });
     } else if (reportType === 'payment_breakdown') {
       csvContent += "Payment Method,Transactions,Total Amount,Revenue Share\n";
@@ -612,13 +604,14 @@ export default function Reports() {
       });
     }
 
-    const encodedUri = encodeURI(csvContent);
+    const encodedUri = URL.createObjectURL(new Blob(['\uFEFF', csvContent], { type: 'text/csv;charset=utf-8' }));
     const link = document.createElement("a");
     link.setAttribute("href", encodedUri);
     link.setAttribute("download", `restaurant_report_${reportType}_${new Date().getTime()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(encodedUri), 1000);
   };
 
   return (
@@ -648,7 +641,7 @@ export default function Reports() {
             </div>
           </div>
           <div style={{ fontSize: '1.4rem', fontWeight: 800, color: '#0f172a' }}>₹{totalFilteredRevenue.toFixed(2)}</div>
-          <span style={{ fontSize: '0.75rem', color: '#64748b' }}>{filteredOrders.length} completed orders</span>
+          <span style={{ fontSize: '0.75rem', color: '#64748b' }}>{filteredOrders.length} paid orders · {excludedSales.unpaid} unpaid · {excludedSales.refunded} refunded · {excludedSales.unavailable} unavailable</span>
         </div>
 
         {/* Cash Sales */}
@@ -754,7 +747,7 @@ export default function Reports() {
           </div>
           <div style={{ display: 'flex', alignItems: 'flex-end' }}>
             <button
-              onClick={exportToCSV}
+              onClick={exportToCSV} disabled={salesUnavailable || isLoading}
               style={{
                 padding: '0.75rem 1.5rem',
                 backgroundColor: '#10b981',
@@ -775,7 +768,7 @@ export default function Reports() {
         </div>
       </div>
 
-      {isLoading ? (
+      {salesUnavailable ? <div role="alert">Sales data unavailable. <button onClick={fetchOrders}>Retry</button></div> : isLoading ? (
         <div style={{ padding: '3rem', textAlign: 'center', color: '#64748b' }}>Compiling Report Data...</div>
       ) : (
         <div style={{ backgroundColor: 'white', borderRadius: '12px', border: '1px solid #e2e8f0', overflow: 'hidden', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
@@ -833,7 +826,7 @@ export default function Reports() {
                               <span style={{ color: '#94a3b8' }}>—</span>
                             )}
                           </td>
-                          <td style={{ padding: '0.85rem 1.25rem', color: '#64748b' }}>{formatISTReceiptDateTime(o.isoDate || o.createdAt)}</td>
+                          <td style={{ padding: '0.85rem 1.25rem', color: '#64748b' }}>{formatISTReceiptDateTime(salesReportingDate(o))}</td>
                           <td style={{ padding: '0.85rem 1.25rem' }}>{o.orderType}</td>
                           <td style={{ padding: '0.85rem 1.25rem' }}>
                             <span style={{

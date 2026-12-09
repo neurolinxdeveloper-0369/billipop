@@ -18,13 +18,15 @@ export interface SavedPosOrder {
 
 export const roundMoney = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 
+export const getPosRegister = () => localStorage.getItem('pos_register_code') || 'MAIN';
+
 export async function savePosOrder(
   payload: Record<string, unknown> & { orderNumber: string; status: SavedPosOrder['status'] },
 ): Promise<SavedPosOrder> {
   const response = await apiFetch('/api/pos/orders', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, registerCode: getPosRegister() }),
   }).catch(() => {
     throw new Error('Could not confirm the save. Your cart is still open. Retry this bill.');
   });

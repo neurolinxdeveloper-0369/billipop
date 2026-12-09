@@ -26,6 +26,7 @@ public class PosController {
     @Autowired private RestaurantSettingsRepository settingsRepo;
     @Autowired private PaymentTransactionRepository paymentRepo;
     @Autowired private InvAuditLogRepository invoiceAuditRepo;
+    @Autowired private RegisterShiftRepository registerShifts;
 
     private static final List<String> OPEN_ORDER_STATUSES =
             List.of("Parked", "Active", "Pending", "Running", "Preparing", "Kitchen", "Served", "Ordered");
@@ -238,6 +239,7 @@ public class PosController {
             companyRepo.lockForPosWrite(company.getId());
             String orderType = String.valueOf(payload.getOrDefault("orderType", "Dine-In"));
             String requestedStatus = String.valueOf(payload.getOrDefault("status", "Parked"));
+            String register = RegisterShift.normalizeCode(Objects.toString(payload.get("registerCode"), null));
             boolean settling = "Completed".equalsIgnoreCase(requestedStatus) || "Paid".equalsIgnoreCase(requestedStatus);
             if (!settling && !"Parked".equalsIgnoreCase(requestedStatus) && !"Pending".equalsIgnoreCase(requestedStatus)) {
                 return ResponseEntity.badRequest().body(Map.of("message", "POS orders must be parked or settled."));
@@ -257,6 +259,14 @@ public class PosController {
                 return ResponseEntity.badRequest().body(Map.of("message", "A stable order number is required to save or retry a POS bill."));
             }
             Long branchId = getBranchId();
+            Branch assignedBranch = userRepo.findByEmail(SecurityContextHolder.getContext().getAuthentication().getName())
+                    .map(User::getBranch).orElse(null);
+            if (assignedBranch != null) {
+                if (branchId != null && !branchId.equals(assignedBranch.getId())) {
+                    return ResponseEntity.status(403).body(Map.of("message", "Branch access denied."));
+                }
+                branchId = assignedBranch.getId();
+            }
             if (branchId == null && payload.get("branchId") != null) {
                 branchId = Long.parseLong(payload.get("branchId").toString());
             }
@@ -291,6 +301,10 @@ public class PosController {
                 }
             }
 
+            if (settling && registerShifts.existsByCompanyIdAndBranchIdAndRegisterCodeAndBusinessDateAndClosedAtIsNotNull(
+                    company.getId(), branchId == null ? 0L : branchId, register, java.time.LocalDate.now(SalesRules.BUSINESS_ZONE))) {
+                return ResponseEntity.status(409).body(Map.of("message", "This register is closed for today."));
+            }
             if (order == null) {
                 order = new CustomerOrder();
                 order.setCompany(company);
@@ -298,6 +312,7 @@ public class PosController {
                 order.setCreatedAt(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
             }
             order.setOrderType(orderType);
+            order.setRegisterCode(register);
             order.setStatus(settling ? "Completed" : ("Parked".equalsIgnoreCase(requestedStatus) ? "Parked" : "Pending"));
             order.setRestaurantTable(table);
             if (branch != null) order.setBranch(branch);
@@ -420,6 +435,8 @@ public class PosController {
         response.put("cgstApplied", order.getCgstApplied());
         response.put("sgstApplied", order.getSgstApplied());
         response.put("paymentMethod", order.getPaymentMethod());
+        response.put("salesStatus", order.getSalesStatus());
+        response.put("salesAt", order.getSalesAt());
         response.put("tableStatus", order.getRestaurantTable() == null ? null : order.getRestaurantTable().getStatus());
         response.put("items", (order.getItems() == null ? List.<OrderItem>of() : order.getItems()).stream().map(item -> Map.of(
                 "dishName", item.getDishName(), "quantity", item.getQuantity(), "price", item.getPrice())).toList());
@@ -430,23 +447,24 @@ public class PosController {
     public ResponseEntity<?> getAllOrders() {
         Company company = getUserCompany();
         if (company == null) return ResponseEntity.status(403).body(java.util.Map.of("message", "Company not found for user"));
-        Long companyId = company.getId();
-
         Long branchId = getBranchId();
+        Branch assignedBranch = userRepo.findByEmail(SecurityContextHolder.getContext().getAuthentication().getName())
+                .map(User::getBranch).orElse(null);
+        if (assignedBranch != null) {
+            if (branchId != null && !branchId.equals(assignedBranch.getId())) {
+                return ResponseEntity.status(403).body(Map.of("message", "Branch access denied."));
+            }
+            branchId = assignedBranch.getId();
+        }
+        if (branchId != null && branchRepo.findByIdAndCompany(branchId, company).isEmpty()) {
+            return ResponseEntity.status(403).body(Map.of("message", "Branch access denied."));
+        }
         List<CustomerOrder> list;
         if (branchId != null) {
             list = new java.util.ArrayList<>(orderRepo.findByCompanyAndBranchId(company, branchId));
         } else {
             list = new java.util.ArrayList<>(orderRepo.findByCompany(company));
         }
-        list.removeIf(o -> {
-            if (o == null) return true;
-            if (o.getStatus() != null && o.getStatus().trim().equalsIgnoreCase("Parked")) return true;
-            String num = o.getOrderNumber() != null ? o.getOrderNumber().replace("#", "").trim() : "";
-            if (num.matches("26000[1-9]") || (num.contains("26000") && num.length() <= 10)) return true;
-            if (o.getCreatedAt() != null && o.getCreatedAt().toString().startsWith("2026-11-23")) return true;
-            return false;
-        });
         list.sort((a, b) -> Long.compare(b.getId() != null ? b.getId() : 0L, a.getId() != null ? a.getId() : 0L));
         return ResponseEntity.ok(list);
     }

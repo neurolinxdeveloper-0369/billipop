@@ -1,15 +1,8 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { apiFetch, makeIdempotencyKey } from '../../api';
 import { roundMoney, savePosOrder } from '../../utils/posOrder';
-import {
-  isTodayIST,
-  formatISTDateTime,
-  isEligibleRevenueOrder,
-  getTodayISTDateString,
-  isUnwantedTestOrder,
-  purgeUnwantedOrdersFromStorage
-} from '../../utils/dateUtils';
+import { getTodayISTDateString } from '../../utils/dateUtils';
 import {
   IndianRupee,
   ShoppingBag,
@@ -29,6 +22,10 @@ import {
 } from 'lucide-react';
 
 interface ResStats {
+  businessDate?: string;
+  todayUnpaidOrders?: number;
+  todayRefundedOrders?: number;
+  todayUnavailableOrders?: number;
   todayRevenue: number;
   todayRevenueDineIn: number;
   todayRevenueTakeaway: number;
@@ -135,308 +132,17 @@ export default function Dashboard() {
   const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
   const [orderToast, setOrderToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
-  /**
-   * Aggregates live orders placed from Orders menu (localStorage + API) and backend stats
-   * Ensuring orders placed from tables immediately appear and generate all dashboard metrics!
-   */
-  const computeDashboardMetrics = useCallback((serverStats?: any, serverOrders?: any[], serverTables?: any[]) => {
-    // 1. Retrieve all locally placed orders from Orders menu
-    let localOrders: any[] = [];
+  const [salesUnavailable, setSalesUnavailable] = useState(false);
+  const fetchStats = async () => {
     try {
-      const cached = localStorage.getItem('pos_recent_orders');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          // Strictly keep only orders placed today in IST and exclude unwanted test orders
-          localOrders = parsed.filter(o => !isUnwantedTestOrder(o) && isTodayIST(o.isoDate || o.createdAt));
-        }
-      }
-    } catch (e) {
-      localOrders = [];
-    }
-
-    // 2. Count occupied and total tables across all configured floors
-    let activeTablesCount = 0;
-    let totalTablesCount = 0;
-
-    let activeOrdersMap: any = {};
-    try {
-      const cachedActive = localStorage.getItem('pos_active_table_orders');
-      if (cachedActive) activeOrdersMap = JSON.parse(cachedActive);
-    } catch (e) {}
-
-    const isTableOccupied = (t: any) => {
-      if (t.status === 'Occupied') return true;
-      if (activeOrdersMap[t.id] || activeOrdersMap[Number(t.id)]) return true;
-      return Object.values(activeOrdersMap).some((o: any) => o?.tableId === t.id || o?.tableName === t.tableName);
-    };
-
-    if (serverTables && Array.isArray(serverTables) && serverTables.length > 0) {
-      // Authoritative source: live server tables from database overlaid with active table orders
-      totalTablesCount = serverTables.length;
-      activeTablesCount = serverTables.filter(isTableOccupied).length;
-      try {
-        const enriched = serverTables.map(t => ({
-          ...t,
-          status: isTableOccupied(t) ? 'Occupied' : (t.status || 'Free')
-        }));
-        localStorage.setItem('floor_tables_1', JSON.stringify(enriched.filter(t => !t.floor || t.floor === 1)));
-      } catch (e) {}
-    } else {
-      // Offline fallback: check localStorage across floors
-      try {
-        for (let floor = 1; floor <= 10; floor++) {
-          const floorDataStr = localStorage.getItem(`floor_tables_${floor}`);
-          if (floorDataStr) {
-            const floorTables: any[] = JSON.parse(floorDataStr);
-            if (Array.isArray(floorTables) && floorTables.length > 0) {
-              totalTablesCount += floorTables.length;
-              activeTablesCount += floorTables.filter(isTableOccupied).length;
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('Local tables count error', e);
-      }
-    }
-
-    // 3. Build unified de-duplicated recent orders list (strictly day-wise: today only)
-    const orderMap = new Map<string, any>();
-
-    // A. Local orders placed directly in Orders menu or POS
-    localOrders.forEach(o => {
-      const key = String(o.orderNumber || o.id);
-      let tableName = o.tableName;
-      if (!tableName) {
-        if (o.orderType === 'Delivery') {
-          tableName = o.customerName ? `Delivery (${o.customerName})` : 'Delivery';
-        } else if (o.orderType === 'Takeaway') {
-          tableName = 'Takeaway';
-        } else {
-          tableName = 'Dine-In';
-        }
-      }
-      orderMap.set(key, {
-        id: o.orderNumber || o.id,
-        orderNumber: o.orderNumber || o.id,
-        table: tableName,
-        orderType: o.orderType || 'Dine-In',
-        time: formatISTDateTime(o.isoDate || o.createdAt),
-        rawDate: o.isoDate || o.createdAt,
-        amount: Number(o.totalAmount || 0),
-        status: o.status || 'Completed',
-        paymentMethod: o.paymentMethod || 'Unpaid'
-      });
-    });
-
-    // B. Orders from server recent endpoint (filter to today only)
-    if (serverOrders && Array.isArray(serverOrders)) {
-      serverOrders.forEach((o: any) => {
-        const key = String(o.orderNumber || o.id).trim();
-        if (isUnwantedTestOrder(o)) return;
-        if (!isTodayIST(o.createdAt)) return;
-        if (!orderMap.has(key)) {
-          let tableName = 'Takeaway';
-          if (o.orderType === 'Dine-In') {
-            tableName = o.restaurantTable?.tableName || 'Dine-In';
-          } else if (o.orderType === 'Delivery') {
-            tableName = o.customerName ? `Delivery (${o.customerName})` : 'Delivery';
-          }
-          orderMap.set(key, {
-            id: o.orderNumber || o.id,
-            orderNumber: o.orderNumber || o.id,
-            table: tableName,
-            orderType: o.orderType || 'Dine-In',
-            time: formatISTDateTime(o.createdAt),
-            rawDate: o.createdAt,
-            amount: Number(o.totalAmount || 0),
-            status: o.status || 'Completed',
-            paymentMethod: o.paymentMethod || 'Unpaid'
-          });
-        }
-      });
-    }
-
-    // C. Orders from serverStats if present (filter to today only)
-    if (serverStats?.recentOrders && Array.isArray(serverStats.recentOrders)) {
-      serverStats.recentOrders.forEach((o: any) => {
-        const key = String(o.orderNumber || o.id).trim();
-        if (isUnwantedTestOrder(o)) return;
-        if (!isTodayIST(o.createdAt || o.time)) return;
-        if (!orderMap.has(key)) {
-          orderMap.set(key, {
-            id: o.orderNumber || o.id,
-            orderNumber: o.orderNumber || o.id,
-            table: o.table || o.orderType || 'Dine-In',
-            orderType: o.orderType || 'Dine-In',
-            time: formatISTDateTime(o.createdAt || o.time),
-            rawDate: o.createdAt || o.time,
-            amount: Number(o.amount || 0),
-            status: o.status || 'Completed',
-            paymentMethod: o.paymentMethod || 'Unpaid'
-          });
-        }
-      });
-    }
-
-    const mergedOrders = Array.from(orderMap.values());
-
-    // Only if table configuration is completely absent (0 tables), use active uncompleted Dine-In orders as fallback
-    if (totalTablesCount === 0) {
-      const activeOrderStatuses = ['pending', 'kitchen', 'preparing', 'running', 'parked', 'served'];
-      const activeDiningOrders = mergedOrders.filter(o => {
-        const isDineIn = o.orderType === 'Dine-In' && o.table && !o.table.toLowerCase().includes('takeaway');
-        const isActive = activeOrderStatuses.includes(String(o.status || '').toLowerCase().trim());
-        return isDineIn && isActive;
-      });
-      const occupiedFromOrders = new Set(activeDiningOrders.map(o => o.table));
-      if (occupiedFromOrders.size > 0) {
-        activeTablesCount = occupiedFromOrders.size;
-        totalTablesCount = Math.max(totalTablesCount, activeTablesCount);
-      }
-    }
-
-    // 4. Calculate Revenue, Orders, and Breakdown
-    // Strictly only eligible completed & paid transactions contribute to revenue.
-    // Exclude Parked, Pending, Unpaid, Cancelled, Voided.
-    const eligibleOrders = mergedOrders.filter(o => isEligibleRevenueOrder(o));
-
-    const computedTotalRev = eligibleOrders.reduce((sum, o) => sum + Number(o.amount || 0), 0);
-
-    const computedDineInRev = eligibleOrders
-      .filter(o => o.orderType === 'Dine-In')
-      .reduce((sum, o) => sum + Number(o.amount || 0), 0);
-
-    const computedTakeawayRev = eligibleOrders
-      .filter(o => o.orderType === 'Takeaway')
-      .reduce((sum, o) => sum + Number(o.amount || 0), 0);
-
-    const computedDeliveryRev = eligibleOrders
-      .filter(o => o.orderType === 'Delivery')
-      .reduce((sum, o) => sum + Number(o.amount || 0), 0);
-
-    const computedDineInCount = eligibleOrders.filter(o => o.orderType === 'Dine-In').length;
-    const computedTakeawayCount = eligibleOrders.filter(o => o.orderType === 'Takeaway').length;
-    const computedDeliveryCount = eligibleOrders.filter(o => o.orderType === 'Delivery').length;
-
-    const computedPendingKots = mergedOrders.filter(
-      o => o.status === 'Pending' || o.status === 'Parked' || o.status === 'Preparing' || o.status === 'Kitchen'
-    ).length;
-
-    const todayOrders = eligibleOrders.length;
-    const todayOrdersDineIn = computedDineInCount;
-    const todayOrdersTakeaway = computedTakeawayCount;
-    const todayOrdersDelivery = computedDeliveryCount;
-
-    // Daily revenue strictly according to orders (if order is zero, revenue MUST be zero)
-    const todayRevenue = todayOrders > 0 ? computedTotalRev : 0;
-    const todayRevenueDineIn = todayOrdersDineIn > 0 ? computedDineInRev : 0;
-    const todayRevenueTakeaway = todayOrdersTakeaway > 0 ? computedTakeawayRev : 0;
-    const todayRevenueDelivery = todayOrdersDelivery > 0 ? computedDeliveryRev : 0;
-
-    // Authoritative table occupancy: if live tables are present, use live occupied count
-    let activeTables = activeTablesCount;
-    if ((!serverTables || serverTables.length === 0) && totalTablesCount === 0 && serverStats?.activeTables !== undefined) {
-      activeTables = serverStats.activeTables;
-    }
-
-    const totalTables = totalTablesCount > 0
-      ? totalTablesCount
-      : (serverStats?.totalTables ? serverStats.totalTables : Math.max(activeTables, 10));
-
-    const avgOrderValue = todayOrders > 0 ? todayRevenue / todayOrders : 0;
-    const pendingKots = Math.max(serverStats?.pendingKots || 0, computedPendingKots);
-
-    // 5. Weekly Revenue Trend calculation
-    const currentDayIdx = (new Date().getDay() + 6) % 7; // 0=Mon, 6=Sun
-    const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    let weeklyRevenue = (serverStats?.weeklyRevenue && serverStats.weeklyRevenue.length === 7)
-      ? [...serverStats.weeklyRevenue]
-      : dayNames.map(d => ({ day: d, amount: 0, orderCount: 0 }));
-
-    weeklyRevenue = weeklyRevenue.map((w, idx) => {
-      let ordCount = Number(w.orderCount || 0);
-      let amt = Number(w.amount || 0);
-
-      // Explicitly zero Monday per user requirement
-      if (w.day === 'Mon' || idx === 0 || w.date === '2026-11-23') {
-        return {
-          ...w,
-          amount: 0,
-          orderCount: 0
-        };
-      }
-
-      // Today's bar strictly reflects today's live orders & revenue
-      if (idx === currentDayIdx) {
-        ordCount = todayOrders;
-        amt = todayRevenue;
-      }
-
-      // STRICT USER RULE: If order is zero, revenue MUST be zero according to orders!
-      // No day can have a revenue balance if order count is 0.
-      if (ordCount === 0 || amt <= 0) {
-        ordCount = 0;
-        amt = 0;
-      }
-
-      return {
-        ...w,
-        amount: amt,
-        orderCount: ordCount
-      };
-    });
-
-    return {
-      todayRevenue,
-      todayRevenueDineIn,
-      todayRevenueTakeaway,
-      todayRevenueDelivery,
-      todayOrders,
-      todayOrdersDineIn,
-      todayOrdersTakeaway,
-      todayOrdersDelivery,
-      activeTables,
-      totalTables,
-      avgOrderValue,
-      weeklyRevenue,
-      recentOrders: mergedOrders.filter(o => o.status !== 'Parked').slice(0, 5),
-      pendingKots
-    };
-  }, []);
-
-  const fetchStats = async (_isManual?: boolean) => {
-    try {
-      purgeUnwantedOrdersFromStorage();
-      // Parallel fetch from API endpoints
-      const [statsRes, recentRes, tablesRes] = await Promise.allSettled([
-        apiFetch('/api/restaurant/dashboard-stats'),
-        apiFetch('/api/pos/orders/recent'),
-        apiFetch('/api/pos/tables')
-      ]);
-
-      let serverStats: any = null;
-      let serverOrders: any[] = [];
-      let serverTables: any[] = [];
-
-      if (statsRes.status === 'fulfilled' && statsRes.value.ok) {
-        serverStats = await statsRes.value.json().catch(() => null);
-      }
-      if (recentRes.status === 'fulfilled' && recentRes.value.ok) {
-        serverOrders = await recentRes.value.json().catch(() => []);
-      }
-      if (tablesRes.status === 'fulfilled' && tablesRes.value.ok) {
-        serverTables = await tablesRes.value.json().catch(() => []);
-      }
-
-      // Compute aggregated live metrics
-      const aggregated = computeDashboardMetrics(serverStats, serverOrders, serverTables);
-      setStats(aggregated);
-    } catch (err) {
-      console.warn('Dashboard stats refresh error:', err);
-      // Fallback compute directly from local store
-      const localOnly = computeDashboardMetrics();
-      setStats(localOnly);
+      const response = await apiFetch('/api/restaurant/dashboard-stats');
+      if (!response.ok) throw new Error('Sales unavailable');
+      const data = await response.json();
+      if (!Array.isArray(data.weeklyRevenue) || !data.businessDate) throw new Error('Invalid sales response');
+      setStats(data);
+      setSalesUnavailable(false);
+    } catch {
+      setSalesUnavailable(true);
     } finally {
       setIsLoading(false);
     }
@@ -672,9 +378,8 @@ export default function Dashboard() {
     return matchesCat && matchesSearch;
   });
 
-  const maxWeeklyRevenue = Math.max(...stats.weeklyRevenue.map((d, idx) => ((d.day === 'Mon' || idx === 0 || d.date === '2026-11-23' || d.orderCount === 0) ? 0 : d.amount)), 1);
-  const totalWeeklyRevenue = stats.weeklyRevenue.reduce((sum, d, idx) => sum + ((d.day === 'Mon' || idx === 0 || d.date === '2026-11-23' || d.orderCount === 0) ? 0 : (d.amount || 0)), 0);
-  const currentDayIndex = (new Date().getDay() + 6) % 7; // 0 = Mon, 6 = Sun
+  const maxWeeklyRevenue = Math.max(...stats.weeklyRevenue.map(day => day.amount), 1);
+  const totalWeeklyRevenue = roundMoney(stats.weeklyRevenue.reduce((sum, day) => sum + day.amount, 0));
 
   const occupancyRate = stats.totalTables && stats.totalTables > 0
     ? Math.round((stats.activeTables / stats.totalTables) * 100)
@@ -688,6 +393,8 @@ export default function Dashboard() {
       </div>
     );
   }
+
+  if (salesUnavailable) return <div role="alert">Sales data unavailable. <button onClick={() => fetchStats()}>Retry</button></div>;
 
   return (
     <div style={{ padding: '0 0 3rem 0', maxWidth: '1440px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
@@ -820,6 +527,7 @@ export default function Dashboard() {
             <span className="dashboard-kpi-badge" style={{ fontSize: '0.75rem', backgroundColor: '#f8fafc', padding: '0.25rem 0.5rem', borderRadius: '6px', color: '#475569', fontWeight: 600 }}>
               Takeaway: ₹{Number(stats.todayRevenueTakeaway || 0).toLocaleString('en-IN')}
             </span>
+            <span>{stats.todayUnpaidOrders ?? 0} unpaid · {stats.todayRefundedOrders ?? 0} refunded · {stats.todayUnavailableOrders ?? 0} unavailable</span>
           </div>
         </div>
 
@@ -1023,12 +731,11 @@ export default function Dashboard() {
 
         {/* Bar Chart Container */}
         <div style={{ height: '230px', display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '0.75rem', padding: '1rem 0.5rem 0 0.5rem' }}>
-          {stats.weeklyRevenue.map((d, index) => {
-            const isMon = d.day === 'Mon' || index === 0 || d.date === '2026-11-23';
-            const dayOrders = isMon ? 0 : (d.orderCount || 0);
-            const dayAmt = (isMon || dayOrders === 0) ? 0 : (d.amount || 0);
+          {stats.weeklyRevenue.map((d) => {
+            const dayOrders = d.orderCount || 0;
+            const dayAmt = d.amount;
             const heightPercent = maxWeeklyRevenue > 0 ? (dayAmt / maxWeeklyRevenue) * 100 : 0;
-            const isToday = index === currentDayIndex;
+            const isToday = d.date === stats.businessDate;
 
             return (
               <div key={d.day} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1, height: '100%', gap: '0.5rem' }}>

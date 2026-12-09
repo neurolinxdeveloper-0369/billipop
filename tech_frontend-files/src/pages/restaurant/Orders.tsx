@@ -8,8 +8,6 @@ import {
   isTodayIST,
   formatISTDateTime,
   formatISTReceiptDateTime,
-  isUnwantedTestOrder,
-  purgeUnwantedOrdersFromStorage
 } from '../../utils/dateUtils';
 import TableSetupModal from '../../components/restaurant/TableSetupModal';
 import FloorTableLayout, { type RestaurantTableData } from '../../components/restaurant/FloorTableLayout';
@@ -164,13 +162,12 @@ export default function RestaurantOrders() {
   });
   const [company, setCompany] = useState<any>(null);
   const [, setRecentOrders] = useState<PlacedOrder[]>(() => {
-    purgeUnwantedOrdersFromStorage();
     const cached = localStorage.getItem('pos_recent_orders');
     if (cached) {
       try {
         const parsed = JSON.parse(cached);
         if (Array.isArray(parsed)) {
-          return parsed.filter(o => isTodayIST(o.isoDate || o.createdAt) && !isUnwantedTestOrder(o));
+          return parsed.filter(o => isTodayIST(o.isoDate || o.createdAt));
         }
       } catch (e) {
         return [];
@@ -750,7 +747,7 @@ export default function RestaurantOrders() {
         .then(res => res.json())
         .then(data => {
           if (Array.isArray(data)) {
-            const todayOrders = data.filter((o: any) => o.status !== 'Parked' && isTodayIST(o.createdAt) && !isUnwantedTestOrder(o));
+            const todayOrders = data.filter((o: any) => o.status !== 'Parked' && isTodayIST(o.createdAt));
             const mapped: PlacedOrder[] = todayOrders.map((o: any) => ({
               id: o.id,
               orderNumber: o.orderNumber,

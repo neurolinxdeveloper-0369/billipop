@@ -1,12 +1,8 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as Icons from 'lucide-react';
-import {
-  isTodayIST,
-  formatISTDateTime,
-  formatISTReceiptDateTime,
-  getTodayISTDateString,
-  isEligibleRevenueOrder
-} from '../../utils/dateUtils';
+import { formatISTDateTime, formatISTReceiptDateTime, getTodayISTDateString } from '../../utils/dateUtils';
+import { apiFetch, makeIdempotencyKey } from '../../api';
+import { getPosRegister, roundMoney } from '../../utils/posOrder';
 
 // --- Theme Colors ---
 const BRAND = {
@@ -69,6 +65,7 @@ export interface DenominationCounts {
 }
 
 export interface ShiftState {
+  id?: string;
   status: 'OPEN' | 'CLOSED';
   shiftNumber: string;
   businessDate: string;
@@ -132,68 +129,121 @@ export interface EodClosingSnapshot {
   expenses: BusinessExpense[];
 }
 
+interface RegisterView {
+  businessDate: string;
+  shift: ShiftState | null;
+  totals: EodClosingSnapshot | null;
+  cashMovements: CashMovement[];
+  expenses: BusinessExpense[];
+  closing: EodClosingSnapshot | null;
+  history: EodClosingSnapshot[];
+}
+
+
 interface EODReconciliationProps {
-  orders: any[];
-  purchases: any[];
-  settings: any;
+
   onRefreshData?: () => void;
 }
 
 export default function EODReconciliation({
-  orders,
-  purchases,
-  settings,
+
   onRefreshData
 }: EODReconciliationProps) {
   // Navigation sub-tabs
   const [activeSubTab, setActiveSubTab] = useState<'reconciliation' | 'history'>('reconciliation');
 
-  // Business Date (IST)
-  const todayDateStr = useMemo(() => getTodayISTDateString(), []);
-  const currentEmployee = useMemo(() => {
-    return localStorage.getItem('username') || settings?.storeName || 'Cashier';
-  }, [settings]);
+  const [registerCode, setRegisterCode] = useState(getPosRegister);
+  const [registerDraft, setRegisterDraft] = useState(registerCode);
+  const [registerView, setRegisterView] = useState<RegisterView | null>(null);
+  const [registerError, setRegisterError] = useState('');
+  const [registerBusy, setRegisterBusy] = useState(false);
+  const generation = useRef(0);
+  const busy = useRef(false);
+  const requestIds = useRef<Record<string, string>>({});
+  const [branchId, setBranchId] = useState(() => localStorage.getItem('activeBranchId') || 'global');
+  const todayDateStr = registerView?.businessDate || getTodayISTDateString();
+  const shiftState: ShiftState = registerView?.shift || {
+    status: 'CLOSED', shiftNumber: '—', businessDate: todayDateStr, openingCash: 0, openedAt: '', openedBy: '',
+  };
+  const cashMovements = registerView?.cashMovements ?? [];
+  const historicalClosings = registerView?.history ?? [];
 
-  // --- 1. Register / Shift State ---
-  const [shiftState, setShiftState] = useState<ShiftState>(() => {
+  const registerRequest = async (action?: string, payload?: Record<string, unknown>) => {
+    const url = '/api/restaurant/register' + (action ? '/' + action : '') + '?register=' + encodeURIComponent(registerCode);
+    const response = await apiFetch(url, action ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    } : {});
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.businessDate) throw new Error(data?.message || data?.detail || 'Register data unavailable.');
+    return data as RegisterView;
+  };
+
+  const refreshRegister = async () => {
+    const request = ++generation.current;
     try {
-      const cached = localStorage.getItem('pos_eod_shift_state');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        // If it matches today's business date, use it
-        if (parsed && parsed.businessDate === todayDateStr) {
-          return parsed;
-        }
-      }
-    } catch (e) {}
-    // Default: not opened yet for today
-    return {
-      status: 'CLOSED',
-      shiftNumber: `SHIFT-${todayDateStr.replace(/-/g, '')}-001`,
-      businessDate: todayDateStr,
-      openedAt: '',
-      openedBy: '',
-      openingCash: 0
+      const state = await registerRequest();
+      if (request !== generation.current) return;
+      setRegisterView(state);
+      setRegisterError('');
+    } catch (error) {
+      if (request === generation.current) setRegisterError(error instanceof Error ? error.message : 'Register data unavailable.');
+    }
+  };
+
+  useEffect(() => {
+    const branchChanged = () => setBranchId(localStorage.getItem('activeBranchId') || 'global');
+    window.addEventListener('branch_changed', branchChanged);
+    return () => window.removeEventListener('branch_changed', branchChanged);
+  }, []);
+
+  useEffect(() => {
+    setRegisterView(null);
+    setRegisterError('');
+    setClosingSuccessSnapshot(null);
+    setViewHistoricalSnapshot(null);
+    setShowOpenRegisterModal(false);
+    setShowCloseRegisterModal(false);
+    setShowCashMovementModal(false);
+    setShowExpenseModal(false);
+    requestIds.current = {};
+    void refreshRegister();
+    const refresh = () => { if (!document.hidden && !busy.current) void refreshRegister(); };
+    const timer = window.setInterval(refresh, 10000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      ++generation.current;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
     };
-  });
+  }, [registerCode, branchId]);
+
+  const mutateRegister = async (action: string, body: Record<string, unknown>) => {
+    if (busy.current || !registerView || registerError) return null;
+    const request = ++generation.current;
+    busy.current = true;
+    setRegisterBusy(true);
+    try {
+      const result = await registerRequest(action, { ...body, shiftId: registerView.shift?.id });
+      if (request !== generation.current) return null;
+      setRegisterView(result);
+      return result;
+    } catch (error) {
+      if (request !== generation.current) return null;
+      alert(error instanceof Error ? error.message : 'Register update unavailable.');
+      await refreshRegister();
+      return null;
+    } finally {
+      busy.current = false;
+      setRegisterBusy(false);
+    }
+  };
+
 
   // Modal for Opening Register
   const [showOpenRegisterModal, setShowOpenRegisterModal] = useState<boolean>(false);
   const [openingCashInput, setOpeningCashInput] = useState<string>('0');
 
   // --- 2. Cash In / Cash Out Movements ---
-  const [cashMovements, setCashMovements] = useState<CashMovement[]>(() => {
-    try {
-      const cached = localStorage.getItem('pos_cash_movements');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          return parsed.filter(m => m.businessDate === todayDateStr);
-        }
-      }
-    } catch (e) {}
-    return [];
-  });
 
   const [showCashMovementModal, setShowCashMovementModal] = useState<boolean>(false);
   const [cashMovementType, setCashMovementType] = useState<'CASH_IN' | 'CASH_OUT'>('CASH_IN');
@@ -201,18 +251,6 @@ export default function EODReconciliation({
   const [cashMovementAmount, setCashMovementAmount] = useState<string>('');
 
   // --- 3. Other Business Expenses ---
-  const [otherExpenses, setOtherExpenses] = useState<BusinessExpense[]>(() => {
-    try {
-      const cached = localStorage.getItem('pos_other_expenses');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          return parsed.filter(e => e.businessDate === todayDateStr && Number(e.amount || 0) > 0 && e.amount !== 2000);
-        }
-      }
-    } catch (e) {}
-    return [];
-  });
 
   const [showExpenseModal, setShowExpenseModal] = useState<boolean>(false);
   const [expenseDesc, setExpenseDesc] = useState<string>('');
@@ -240,220 +278,30 @@ export default function EODReconciliation({
   const [showCloseRegisterModal, setShowCloseRegisterModal] = useState<boolean>(false);
   const [closingSuccessSnapshot, setClosingSuccessSnapshot] = useState<EodClosingSnapshot | null>(null);
 
-  // Historical Closings
-  const [historicalClosings, setHistoricalClosings] = useState<EodClosingSnapshot[]>(() => {
-    try {
-      const cached = localStorage.getItem('pos_eod_closings');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch (e) {}
-    return [];
-  });
 
   const [viewHistoricalSnapshot, setViewHistoricalSnapshot] = useState<EodClosingSnapshot | null>(null);
 
-  // Persist shift state whenever changed
-  useEffect(() => {
-    try {
-      localStorage.setItem('pos_eod_shift_state', JSON.stringify(shiftState));
-    } catch (e) {}
-  }, [shiftState]);
-
-  // Persist cash movements
-  useEffect(() => {
-    try {
-      const cached = localStorage.getItem('pos_cash_movements');
-      let all: CashMovement[] = cached ? JSON.parse(cached) : [];
-      if (!Array.isArray(all)) all = [];
-      const others = all.filter(m => m.businessDate !== todayDateStr);
-      localStorage.setItem('pos_cash_movements', JSON.stringify([...others, ...cashMovements]));
-    } catch (e) {}
-  }, [cashMovements, todayDateStr]);
-
-  // Persist other expenses
-  useEffect(() => {
-    try {
-      const cached = localStorage.getItem('pos_other_expenses');
-      let all: BusinessExpense[] = cached ? JSON.parse(cached) : [];
-      if (!Array.isArray(all)) all = [];
-      const others = all.filter(e => e.businessDate !== todayDateStr);
-      localStorage.setItem('pos_other_expenses', JSON.stringify([...others, ...otherExpenses]));
-    } catch (e) {}
-  }, [otherExpenses, todayDateStr]);
-
-  // Persist historical closings
-  useEffect(() => {
-    try {
-      localStorage.setItem('pos_eod_closings', JSON.stringify(historicalClosings));
-    } catch (e) {}
-  }, [historicalClosings]);
-
-  // --- Calculations for Today's Sales & Expenses ---
-  const safeOrders = useMemo(() => Array.isArray(orders) ? orders : [], [orders]);
-  const safePurchases = useMemo(() => Array.isArray(purchases) ? purchases : [], [purchases]);
-
-  // Eligible Completed Orders for Today
-  const todayEligibleOrders = useMemo(() => {
-    return safeOrders.filter(o => o && (o.createdAt || o.isoDate) && isTodayIST(o.createdAt || o.isoDate) && isEligibleRevenueOrder(o));
-  }, [safeOrders]);
-
-  // Today's Vendor Purchases (Excludes Draft, Pending, Approved or non-received POs, and sample POs)
-  const todayPurchases = useMemo(() => {
-    return safePurchases.filter(p => {
-      if (p.status === 'Draft' || p.status === 'Pending' || p.status === 'Approved' || p.status === 'Cancelled' || p.poNumber?.includes('43441') || p.poNumber?.includes('71455') || p.invoiceNumber?.includes('71455') || p.invoiceNumber?.includes('INV-AAK')) return false;
-      const pDate = p.invoiceDate || p.orderDate || p.createdAt;
-      return pDate && isTodayIST(pDate);
-    });
-  }, [safePurchases]);
-
-  // Payment Breakdown Calculations
-  const paymentBreakdown = useMemo(() => {
-    let cashCount = 0;
-    let cashAmount = 0;
-    let cardCount = 0;
-    let cardAmount = 0;
-    let upiCount = 0;
-    let upiAmount = 0;
-    let aggregatorCount = 0;
-    let aggregatorAmount = 0;
-    let splitOrdersCount = 0;
-    let splitOrdersAmount = 0;
-
-    todayEligibleOrders.forEach(o => {
-      const amt = Number(o.totalAmount || 0);
-      const pm = String(o.paymentMethod || '').trim();
-
-      if (o.orderType === 'Swiggy' || o.orderType === 'Zomato' || pm.includes('Prepaid')) {
-        aggregatorCount++;
-        aggregatorAmount += amt;
-      } else if (pm.startsWith('Split')) {
-        splitOrdersCount++;
-        splitOrdersAmount += amt;
-        const cashMatch = pm.match(/Cash:\s*₹?([0-9.]+)/i);
-        const upiMatch = pm.match(/UPI:\s*₹?([0-9.]+)/i);
-        const cardMatch = pm.match(/Card:\s*₹?([0-9.]+)/i);
-
-        if (cashMatch) {
-          cashCount++;
-          cashAmount += parseFloat(cashMatch[1]) || 0;
-        }
-        if (upiMatch) {
-          upiCount++;
-          upiAmount += parseFloat(upiMatch[1]) || 0;
-        }
-        if (cardMatch) {
-          cardCount++;
-          cardAmount += parseFloat(cardMatch[1]) || 0;
-        }
-      } else if (pm.toLowerCase().includes('cash')) {
-        cashCount++;
-        cashAmount += amt;
-      } else if (pm.toLowerCase().includes('card')) {
-        cardCount++;
-        cardAmount += amt;
-      } else if (pm.toLowerCase().includes('upi')) {
-        upiCount++;
-        upiAmount += amt;
-      } else {
-        upiCount++;
-        upiAmount += amt;
-      }
-    });
-
-    const grossRevenue = todayEligibleOrders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
-
-    return {
-      grossRevenue,
-      cashCount,
-      cashAmount,
-      cardCount,
-      cardAmount,
-      upiCount,
-      upiAmount,
-      aggregatorCount,
-      aggregatorAmount,
-      splitOrdersCount,
-      splitOrdersAmount
-    };
-  }, [todayEligibleOrders]);
-
-  // Cash In and Cash Out Totals
-  const cashInTotal = useMemo(() => {
-    return cashMovements
-      .filter(m => m.type === 'CASH_IN' && (m.paymentMethod === 'Cash' || !m.paymentMethod))
-      .reduce((sum, m) => sum + (m.amount || 0), 0);
-  }, [cashMovements]);
-
-  // UPI In (Digital deposit - does NOT increase drawer physical cash)
-  const upiInTotal = useMemo(() => {
-    return cashMovements
-      .filter(m => m.type === 'CASH_IN' && m.paymentMethod === 'UPI')
-      .reduce((sum, m) => sum + (m.amount || 0), 0);
-  }, [cashMovements]);
-
-  // Physical Cash Out (Deducted from drawer)
-  const cashOutTotal = useMemo(() => {
-    return cashMovements
-      .filter(m => m.type === 'CASH_OUT' && (m.paymentMethod === 'Cash' || !m.paymentMethod))
-      .reduce((sum, m) => sum + (m.amount || 0), 0);
-  }, [cashMovements]);
-
-  // UPI Out (Digital disbursal - NOT deducted from drawer)
-  const upiOutTotal = useMemo(() => {
-    return cashMovements
-      .filter(m => m.type === 'CASH_OUT' && m.paymentMethod === 'UPI')
-      .reduce((sum, m) => sum + (m.amount || 0), 0);
-  }, [cashMovements]);
-
-  // Expenses Breakdown
-  const expensesBreakdown = useMemo(() => {
-    // Vendor purchases - ONLY actually received/paid goods receipts with recorded payment (excluding sample POs)
-    const paidPurchases = todayPurchases.filter(p =>
-      (p.status === 'Received' || p.status === 'Paid') &&
-      Number(p.amountPaid || 0) > 0 &&
-      !p.poNumber?.includes('71455') &&
-      !p.poNumber?.includes('43441') &&
-      !p.invoiceNumber?.includes('71455') &&
-      !p.invoiceNumber?.includes('INV-AAK')
-    );
-    const vendorPayoutsTotal = paidPurchases.reduce((sum, p) => sum + Number(p.amountPaid || 0), 0);
-    const vendorPayoutsCash = paidPurchases
-      .filter(p => String(p.paymentMethod || '').toLowerCase() === 'cash')
-      .reduce((sum, p) => sum + Number(p.amountPaid || 0), 0);
-
-    // Other business expenses (excluding any sample/test amounts)
-    const validOtherExpenses = otherExpenses.filter(e => {
-      const amt = Number(e.amount || 0);
-      const desc = String(e.description || '').toLowerCase();
-      return amt > 0 && amt !== 2000 && !desc.includes('sample') && !desc.includes('test') && !desc.includes('71455');
-    });
-    const otherExpensesTotal = validOtherExpenses.reduce((sum, e) => sum + (e.amount || 0), 0);
-    const otherExpensesCash = validOtherExpenses
-      .filter(e => e.paidFromTill || e.paymentMethod === 'Cash')
-      .reduce((sum, e) => sum + (e.amount || 0), 0);
-
-    const totalCashExpenses = vendorPayoutsCash + otherExpensesCash;
-    const totalExpenses = vendorPayoutsTotal + otherExpensesTotal;
-
-    return {
-      vendorPayoutsTotal,
-      vendorPayoutsCash,
-      otherExpensesTotal,
-      otherExpensesCash,
-      totalCashExpenses,
-      totalExpenses
-    };
-  }, [todayPurchases, otherExpenses]);
-
-  // Expected Cash Calculation:
-  // Expected Cash = Opening Cash + Cash Sales + Cash In - Cash Out - Cash Expenses Paid in Cash
-  const openingCash = shiftState.openingCash || 0;
+  const shared = registerView?.totals;
+  const paymentBreakdown = {
+    cashCount: 0, cashAmount: 0, cardCount: 0, cardAmount: 0, upiCount: 0, upiAmount: 0,
+    aggregatorCount: 0, aggregatorAmount: 0, splitOrdersCount: 0, splitOrdersAmount: 0,
+    ...shared?.paymentBreakdown, grossRevenue: shared?.grossRevenue ?? 0,
+  };
+  const cashInTotal = shared?.totalCashIn ?? 0;
+  const cashOutTotal = shared?.totalCashOut ?? 0;
+  const upiOutTotal = shared?.totalUpiOut ?? 0;
+  const upiInTotal = cashMovements.filter(m => m.type === 'CASH_IN' && m.paymentMethod === 'UPI').reduce((sum, m) => sum + m.amount, 0);
+  const expensesBreakdown = {
+    vendorPayoutsTotal: shared?.vendorPayoutsTotal ?? 0, vendorPayoutsCash: shared?.vendorPayoutsCash ?? 0,
+    otherExpensesTotal: shared?.otherExpensesTotal ?? 0, otherExpensesCash: shared?.otherExpensesCash ?? 0,
+    totalCashExpenses: shared?.totalCashExpenses ?? 0,
+    totalExpenses: (shared?.vendorPayoutsTotal ?? 0) + (shared?.otherExpensesTotal ?? 0),
+  };
+  const openingCash = shiftState.openingCash;
   const cashSales = paymentBreakdown.cashAmount;
-  const expectedCashInTill = useMemo(() => {
-    return openingCash + cashSales + cashInTotal - cashOutTotal - expensesBreakdown.totalCashExpenses;
-  }, [openingCash, cashSales, cashInTotal, cashOutTotal, expensesBreakdown.totalCashExpenses]);
+  const expectedCashInTill = shared?.expectedCash ?? 0;
+  const netCashFlow = shared?.netCashFlow ?? 0;
+
 
   // Actual Cash Counted Calculation
   const calculatedDenominationsTotal = useMemo(() => {
@@ -469,16 +317,17 @@ export default function EODReconciliation({
   }, [denominations]);
 
   const actualCashCounted = useMemo(() => {
+    if (registerView?.closing) return registerView.closing.actualCash;
     if (useDenominations) {
       return calculatedDenominationsTotal;
     }
     const parsed = parseFloat(manualActualCash);
     return isNaN(parsed) ? 0 : parsed;
-  }, [useDenominations, calculatedDenominationsTotal, manualActualCash]);
+  }, [registerView?.closing, useDenominations, calculatedDenominationsTotal, manualActualCash]);
 
   // Variance Calculation
   const cashVariance = useMemo(() => {
-    return actualCashCounted - expectedCashInTill;
+    return roundMoney(actualCashCounted - expectedCashInTill);
   }, [actualCashCounted, expectedCashInTill]);
 
   const varianceStatus = useMemo<'BALANCED' | 'SHORTAGE' | 'EXCESS'>(() => {
@@ -487,141 +336,55 @@ export default function EODReconciliation({
     return 'EXCESS';
   }, [cashVariance]);
 
-  // Net Cash Flow:
-  // Total Cash Inflows (Cash Sales + Cash In) - Total Cash Outflows (Cash Out + Cash Expenses)
-  const netCashFlow = useMemo(() => {
-    return (cashSales + cashInTotal) - (cashOutTotal + expensesBreakdown.totalCashExpenses);
-  }, [cashSales, cashInTotal, cashOutTotal, expensesBreakdown.totalCashExpenses]);
-
-  // --- Handlers ---
-  const handleOpenRegister = () => {
-    const floatAmount = parseFloat(openingCashInput) || 0;
-    const newShift: ShiftState = {
-      status: 'OPEN',
-      shiftNumber: `SHIFT-${todayDateStr.replace(/-/g, '')}-001`,
-      businessDate: todayDateStr,
-      openedAt: new Date().toISOString(),
-      openedBy: currentEmployee,
-      openingCash: floatAmount
-    };
-    setShiftState(newShift);
-    setShowOpenRegisterModal(false);
+  const handleOpenRegister = async () => {
+    if (!openingCashInput.trim()) return;
+    if (await mutateRegister('open', { openingCash: openingCashInput })) setShowOpenRegisterModal(false);
   };
 
-  const handleAddCashMovement = (e: React.FormEvent) => {
+  const handleAddCashMovement = async (e: React.FormEvent) => {
     e.preventDefault();
-    const amt = parseFloat(cashMovementAmount);
-    if (isNaN(amt) || amt <= 0) return;
-
-    const autoReason = cashMovementType === 'CASH_IN'
-      ? `${cashMovementPaymentMethod} Deposit`
-      : `${cashMovementPaymentMethod} Withdrawal`;
-
-    const newMov: CashMovement = {
-      id: `MOV-${Date.now()}`,
-      shiftNumber: shiftState.shiftNumber,
-      businessDate: todayDateStr,
-      type: cashMovementType,
-      paymentMethod: cashMovementPaymentMethod,
-      amount: amt,
-      reason: autoReason,
-      category: cashMovementType === 'CASH_IN' ? 'Deposit' : 'Withdrawal',
-      timestamp: new Date().toISOString(),
-      employeeName: currentEmployee
-    };
-
-    setCashMovements(prev => [newMov, ...prev]);
-    setCashMovementAmount('');
-    setCashMovementPaymentMethod('Cash');
-    setShowCashMovementModal(false);
+    if (!(Number(cashMovementAmount) > 0)) return;
+    requestIds.current.movement ??= makeIdempotencyKey('movement');
+    const category = cashMovementType === 'CASH_IN' ? 'Deposit' : 'Withdrawal';
+    if (await mutateRegister('movement', {
+      id: requestIds.current.movement, type: cashMovementType, paymentMethod: cashMovementPaymentMethod,
+      amount: cashMovementAmount, category, reason: cashMovementPaymentMethod + ' ' + category,
+    })) {
+      delete requestIds.current.movement;
+      setCashMovementAmount('');
+      setCashMovementPaymentMethod('Cash');
+      setShowCashMovementModal(false);
+    }
   };
 
-  const handleAddExpense = (e: React.FormEvent) => {
+  const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    const amt = parseFloat(expenseAmount);
-    if (isNaN(amt) || amt <= 0) return;
-    if (!expenseDesc.trim()) return;
-
-    const newExp: BusinessExpense = {
-      id: `EXP-${Date.now()}`,
-      businessDate: todayDateStr,
-      description: expenseDesc.trim(),
-      category: expenseCategory,
-      amount: amt,
-      paymentMethod: expensePaymentMethod,
-      paidFromTill: expensePaymentMethod === 'Cash',
-      timestamp: new Date().toISOString(),
-      recordedBy: currentEmployee
-    };
-
-    setOtherExpenses(prev => [newExp, ...prev]);
-    setExpenseDesc('');
-    setExpenseAmount('');
-    setShowExpenseModal(false);
+    if (!(Number(expenseAmount) > 0) || !expenseDesc.trim()) return;
+    requestIds.current.expense ??= makeIdempotencyKey('expense');
+    if (await mutateRegister('expense', { id: requestIds.current.expense, amount: expenseAmount,
+      description: expenseDesc.trim(), paymentMethod: expensePaymentMethod, category: expenseCategory })) {
+      delete requestIds.current.expense;
+      setExpenseDesc('');
+      setExpenseAmount('');
+      setShowExpenseModal(false);
+    }
   };
 
-  // Close Register & Save Permanent Snapshot
-  const handleConfirmCloseRegister = () => {
-    if (varianceStatus !== 'BALANCED' && !varianceReason.trim()) {
-      alert('Please provide an explanation for the cash variance before closing the register.');
+  const handleConfirmCloseRegister = async () => {
+    if (!useDenominations && !manualActualCash.trim()) {
+      alert('Enter the counted cash, including zero for an empty till.');
       return;
     }
-
-    const closingSnapshot: EodClosingSnapshot = {
-      id: `EOD-${todayDateStr.replace(/-/g, '')}-${Date.now().toString().slice(-4)}`,
-      businessDate: todayDateStr,
-      shiftNumber: shiftState.shiftNumber,
-      openedAt: shiftState.openedAt || new Date().toISOString(),
-      openedBy: shiftState.openedBy || currentEmployee,
-      closedAt: new Date().toISOString(),
-      closedBy: currentEmployee,
-      restaurantName: settings?.storeName || 'BilliPoP Restaurant',
-      restaurantAddress: settings?.address || '',
-      restaurantGst: settings?.gstNumber || '',
-      grossRevenue: paymentBreakdown.grossRevenue,
-      cashSales: paymentBreakdown.cashAmount,
-      cardSales: paymentBreakdown.cardAmount,
-      upiSales: paymentBreakdown.upiAmount,
-      aggregatorSales: paymentBreakdown.aggregatorAmount,
-      vendorPayoutsTotal: expensesBreakdown.vendorPayoutsTotal,
-      vendorPayoutsCash: expensesBreakdown.vendorPayoutsCash,
-      otherExpensesTotal: expensesBreakdown.otherExpensesTotal,
-      otherExpensesCash: expensesBreakdown.otherExpensesCash,
-      totalCashExpenses: expensesBreakdown.totalCashExpenses,
-      totalCashIn: cashInTotal,
-      totalCashOut: cashOutTotal,
-      totalUpiOut: upiOutTotal,
-      netCashFlow: netCashFlow,
-      eligibleOrdersCount: todayEligibleOrders.length,
-      openingCash: openingCash,
-      expectedCash: expectedCashInTill,
-      actualCash: actualCashCounted,
-      variance: cashVariance,
-      varianceStatus: varianceStatus,
-      varianceReason: varianceReason.trim() || undefined,
-      denominations: { ...denominations },
-      paymentBreakdown: { ...paymentBreakdown },
-      cashMovements: [...cashMovements],
-      expenses: [...otherExpenses]
-    };
-
-    // Update shift state to CLOSED
-    setShiftState(prev => ({
-      ...prev,
-      status: 'CLOSED',
-      closedAt: closingSnapshot.closedAt,
-      closedBy: closingSnapshot.closedBy
-    }));
-
-    // Add to historical closings (prevent duplicates for same shift)
-    setHistoricalClosings(prev => {
-      const filtered = prev.filter(c => c.shiftNumber !== closingSnapshot.shiftNumber);
-      return [closingSnapshot, ...filtered];
+    const result = await mutateRegister('close', {
+      actualCash: actualCashCounted.toFixed(2), varianceReason: varianceReason.trim(),
+      denominations: useDenominations ? denominations : undefined,
     });
-
-    setClosingSuccessSnapshot(closingSnapshot);
-    setShowCloseRegisterModal(false);
+    if (result?.closing) {
+      setClosingSuccessSnapshot(result.closing);
+      setShowCloseRegisterModal(false);
+    }
   };
+
 
   // --- Report Export Generators ---
 
@@ -1168,7 +931,7 @@ export default function EODReconciliation({
               border: `1px solid ${shiftState.status === 'OPEN' ? '#bbf7d0' : '#fecaca'}`
             }}>
               <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: shiftState.status === 'OPEN' ? BRAND.success : BRAND.error }} />
-              {shiftState.status === 'OPEN' ? 'REGISTER ACTIVE / OPEN' : 'REGISTER CLOSED'}
+              {registerError ? 'REGISTER UNAVAILABLE' : !registerView ? 'LOADING REGISTER' : !registerView.shift ? 'REGISTER NOT OPENED' : shiftState.status === 'OPEN' ? 'REGISTER ACTIVE / OPEN' : 'REGISTER CLOSED'}
             </span>
           </div>
 
@@ -1186,9 +949,23 @@ export default function EODReconciliation({
 
         {/* Action Controls */}
         <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
-          {onRefreshData && (
+          <form onSubmit={event => {
+            event.preventDefault();
+            const code = registerDraft.trim().toUpperCase();
+            if (!/^[A-Z0-9][A-Z0-9_-]{0,31}$/.test(code)) return;
+            localStorage.setItem('pos_register_code', code);
+            setRegisterCode(code);
+          }} style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+            <label htmlFor="register-code">Register</label>
+            <input id="register-code" value={registerDraft} onChange={event => setRegisterDraft(event.target.value)}
+              required maxLength={32} disabled={registerBusy} />
+            <button type="submit" disabled={registerBusy}>Use register</button>
+          </form>
+          {registerError && <span role="alert">{registerError}</span>}
+
+          {(
             <button
-              onClick={() => onRefreshData()}
+              onClick={() => { void refreshRegister(); onRefreshData?.(); }} disabled={registerBusy}
               title="Refresh Live Sales & Purchase Data"
               style={{
                 backgroundColor: '#f1f5f9',
@@ -1208,7 +985,7 @@ export default function EODReconciliation({
             </button>
           )}
 
-          {shiftState.status === 'CLOSED' ? (
+          {!registerView || registerError ? null : !registerView.shift ? (
             <button
               onClick={() => {
                 setOpeningCashInput('0');
@@ -1231,7 +1008,7 @@ export default function EODReconciliation({
             >
               <Icons.KeyRound size={18} color="#ffffff" /> Open Register for Shift
             </button>
-          ) : (
+          ) : shiftState.status === 'OPEN' ? (
             <>
               <button
                 onClick={() => {
@@ -1273,7 +1050,7 @@ export default function EODReconciliation({
                 <Icons.Receipt size={16} /> + Record Expense
               </button>
             </>
-          )}
+          ) : null}
 
           {/* SubTab Toggle */}
           <div style={{ backgroundColor: '#f1f5f9', padding: '3px', borderRadius: '8px', display: 'flex' }}>
@@ -1324,7 +1101,7 @@ export default function EODReconciliation({
                 <Icons.BarChart2 size={20} color={BRAND.primary} />
                 Today's Cash Flow Summary
               </h3>
-              <span style={{ fontSize: '0.8rem', color: BRAND.textSecondary }}>{todayEligibleOrders.length} Paid Orders</span>
+              <span style={{ fontSize: '0.8rem', color: BRAND.textSecondary }}>{(shared?.eligibleOrdersCount ?? 0)} Paid Orders</span>
             </div>
 
             {/* Total Gross Revenue */}
@@ -1634,7 +1411,7 @@ export default function EODReconciliation({
                   <div style={{ marginTop: '0.75rem' }}>
                     <input
                       type="text"
-                      value={varianceReason}
+                      value={registerView?.closing?.varianceReason ?? varianceReason} readOnly={!!registerView?.closing}
                       onChange={e => setVarianceReason(e.target.value)}
                       placeholder="Required: Reason for shortage / excess (e.g., Rounding, change error)..."
                       style={{
@@ -1654,7 +1431,7 @@ export default function EODReconciliation({
             {/* Close Register Button */}
             <div>
               <button
-                disabled={shiftState.status === 'CLOSED'}
+                disabled={!registerView || !!registerError || registerBusy || shiftState.status === 'CLOSED'}
                 onClick={() => setShowCloseRegisterModal(true)}
                 style={{
                   width: '100%',
@@ -2061,11 +1838,11 @@ export default function EODReconciliation({
                 <div style={{ fontSize: '0.75rem', color: BRAND.error, marginTop: '4px' }}>
                   * This will be deducted from Expected Cash in Till.
                 </div>
-              ) : (
+              ) : shiftState.status === 'OPEN' ? (
                 <div style={{ fontSize: '0.75rem', color: BRAND.textSecondary, marginTop: '4px' }}>
                   * Recorded as business expense, but will NOT affect physical till drawer cash.
                 </div>
-              )}
+              ) : null}
             </div>
 
             <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'flex-end' }}>
@@ -2162,7 +1939,7 @@ export default function EODReconciliation({
                 <textarea
                   rows={2}
                   required
-                  value={varianceReason}
+                  value={registerView?.closing?.varianceReason ?? varianceReason} readOnly={!!registerView?.closing}
                   onChange={e => setVarianceReason(e.target.value)}
                   placeholder="Explain the reason for discrepancy..."
                   style={{ width: '100%', padding: '0.65rem', borderRadius: '6px', border: `1.5px solid ${BRAND.error}`, fontSize: '0.85rem', boxSizing: 'border-box' }}
@@ -2180,7 +1957,7 @@ export default function EODReconciliation({
               </button>
               <button
                 type="button"
-                onClick={handleConfirmCloseRegister}
+                onClick={handleConfirmCloseRegister} disabled={registerBusy}
                 style={{
                   padding: '0.75rem 1.5rem',
                   borderRadius: '8px',

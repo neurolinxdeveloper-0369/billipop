@@ -57,6 +57,83 @@ class ErpApiApplicationTests {
 	@Autowired private EntityManager entityManager;
 	@Autowired private RestaurantSettingsRepository restaurantSettingsRepository;
 
+	@Autowired private com.tech.source.controller.RegisterCloseController registerController;
+
+	@Test
+	void businessWeekIncludesMondayAndUsesOnlyPaidSales() {
+		CustomerOrder monday = salesOrder("2026-11-22T18:30:00", "Completed", "Cash", "450.00");
+		CustomerOrder wednesday = salesOrder("2026-11-24T18:30:00", "Paid", "UPI", "240.00");
+		CustomerOrder unpaid = salesOrder("2026-11-24T18:30:00", "Parked", "Cash", "100.00");
+		CustomerOrder refunded = salesOrder("2026-11-24T18:30:00", "Refunded", "Cash", "110.00");
+		CustomerOrder unavailable = salesOrder("2026-11-24T18:30:00", "Paid", "Provider", "120.00");
+		var week = SalesRules.week(List.of(monday, wednesday, unpaid, refunded, unavailable),
+				java.time.LocalDate.parse("2026-11-25"));
+		assertEquals(new BigDecimal("450.00"), week.get(0).get("amount"));
+		assertEquals(new BigDecimal("240.00"), week.get(2).get("amount"));
+		assertEquals(new BigDecimal("690.00"), week.stream().map(day -> (BigDecimal) day.get("amount"))
+				.reduce(BigDecimal.ZERO, BigDecimal::add));
+		assertEquals("UNPAID", unpaid.getSalesStatus());
+		assertEquals("REFUNDED", refunded.getSalesStatus());
+		assertEquals("UNAVAILABLE", unavailable.getSalesStatus());
+	}
+
+	private CustomerOrder salesOrder(String utc, String status, String payment, String amount) {
+		CustomerOrder order = new CustomerOrder();
+		order.setCreatedAt(java.time.LocalDateTime.parse(utc));
+		order.setStatus(status);
+		order.setPaymentMethod(payment);
+		order.setTotalAmount(new BigDecimal(amount));
+		return order;
+	}
+
+	@Test
+	void concurrentRegisterCloseReturnsOnePersistedSnapshot() throws Exception {
+		Company company = companyRepository.save(new Company("Concurrent Register", "Restaurant"));
+		String email = "register-" + java.util.UUID.randomUUID() + "@verify.test";
+		User cashier = new User(email, "secret");
+		cashier.setCompany(company);
+		cashier.setRole(roleRepository.save(new Role("Company Admin", company)));
+		userRepository.save(cashier);
+		var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+		var ready = new java.util.concurrent.CountDownLatch(2);
+		var start = new java.util.concurrent.CountDownLatch(1);
+		try {
+			authenticateCashier(email);
+			var opened = registerController.mutate("open", null, "TILL-1", Map.of("openingCash", "100.00"));
+			Object shiftId = ((Map<?, ?>) opened.get("shift")).get("id");
+			java.util.function.Function<String, java.util.concurrent.Callable<Map<String, Object>>> terminal = counted -> () -> {
+				authenticateCashier(email);
+				try {
+					ready.countDown();
+					assertTrue(start.await(10, java.util.concurrent.TimeUnit.SECONDS));
+					return registerController.mutate("close", null, "TILL-1", Map.of(
+							"shiftId", shiftId, "actualCash", counted, "varianceReason", "Counted by cashier"));
+				} finally {
+					SecurityContextHolder.clearContext();
+				}
+			};
+			var first = pool.submit(terminal.apply("99.00"));
+			var second = pool.submit(terminal.apply("101.00"));
+			assertTrue(ready.await(10, java.util.concurrent.TimeUnit.SECONDS));
+			start.countDown();
+			var close = first.get(30, java.util.concurrent.TimeUnit.SECONDS).get("closing");
+			assertNotNull(close);
+			assertEquals(close, second.get(30, java.util.concurrent.TimeUnit.SECONDS).get("closing"));
+			var reloaded = registerController.view(null, "TILL-1");
+			assertEquals(close, reloaded.get("closing"));
+			assertEquals(List.of(close), reloaded.get("history"));
+			assertNull(registerController.view(null, "TILL-2").get("closing"));
+		} finally {
+			SecurityContextHolder.clearContext();
+			pool.shutdownNow();
+		}
+	}
+
+	private void authenticateCashier(String email) {
+		SecurityContextHolder.getContext().setAuthentication(
+				new UsernamePasswordAuthenticationToken(email, null, List.of()));
+	}
+
 	@Test
 	void contextLoads() {
 	}

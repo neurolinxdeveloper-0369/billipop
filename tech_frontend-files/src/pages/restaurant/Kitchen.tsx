@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { apiFetch } from '../../api';
 import * as Icons from 'lucide-react';
-import { parseUtcDate, formatISTTime, getElapsedMinutesIST, isUnwantedTestOrder } from '../../utils/dateUtils';
+import { parseUtcDate, formatISTTime, getElapsedMinutesIST } from '../../utils/dateUtils';
 
 interface OrderItem {
   id?: number;
@@ -95,7 +95,7 @@ export default function KitchenDisplay() {
       }
       const data = await res.json();
       if (Array.isArray(data)) {
-        setAllOrders(data.filter((o: any) => !isUnwantedTestOrder(o)));
+        setAllOrders(data);
         setErrorMessage(null);
       } else {
         setAllOrders([]);

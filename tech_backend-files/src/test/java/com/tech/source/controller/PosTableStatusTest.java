@@ -48,6 +48,7 @@ class PosTableStatusTest {
     @Mock private DishRepository dishRepo;
     @Mock private PaymentTransactionRepository paymentRepo;
     @Mock private RestaurantSettingsRepository settingsRepo;
+    @Mock private com.tech.source.repository.RegisterShiftRepository registerShifts;
     @Mock private OrderPlacementService orderPlacementService;
     @Mock private UrbanPiperService urbanPiperService;
     @Mock private HttpServletRequest request;

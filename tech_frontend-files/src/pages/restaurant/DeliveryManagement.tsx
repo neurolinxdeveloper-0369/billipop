@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { apiFetch } from '../../api';
 import * as Icons from 'lucide-react';
-import { parseUtcDate, formatISTTime, getElapsedMinutesIST, isUnwantedTestOrder } from '../../utils/dateUtils';
+import { parseUtcDate, formatISTTime, getElapsedMinutesIST } from '../../utils/dateUtils';
 
 export interface DeliveryOrder {
   id: number;
@@ -136,7 +136,7 @@ export default function DeliveryManagement() {
       if (ordersRes.ok) {
         const data = await ordersRes.json();
         if (Array.isArray(data)) {
-          setOrders(data.filter((o: any) => !isUnwantedTestOrder(o)));
+          setOrders(data);
           setErrorMessage(null);
         }
       } else {
@@ -145,7 +145,7 @@ export default function DeliveryManagement() {
         if (allRes.ok) {
           const allData = await allRes.json();
           if (Array.isArray(allData)) {
-            setOrders(allData.filter((o: any) => o.orderType === 'Delivery' && !isUnwantedTestOrder(o)));
+            setOrders(allData.filter((o: any) => o.orderType === 'Delivery'));
           }
         }
       }

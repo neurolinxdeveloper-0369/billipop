@@ -6,8 +6,7 @@ import {
   isEligibleRevenueOrder,
   getISTHour,
   parseUtcDate,
-  isUnwantedTestOrder,
-  purgeUnwantedOrdersFromStorage
+  salesReportingDate,
 } from '../../utils/dateUtils';
 
 const COLORS = ['#E88219', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899'];
@@ -15,6 +14,7 @@ const COLORS = ['#E88219', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899'
 export default function Analytics() {
   const [orders, setOrders] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [salesUnavailable, setSalesUnavailable] = useState(false);
   const [activeBranchId, setActiveBranchId] = useState<string>(localStorage.getItem('activeBranchId') || 'global');
 
   useEffect(() => {
@@ -29,26 +29,25 @@ export default function Analytics() {
   useEffect(() => {
     setIsLoading(true);
 
-    purgeUnwantedOrdersFromStorage();
-
     apiFetch('/api/pos/orders/all')
-      .then(res => res.ok ? res.json() : [])
-      .catch(() => [])
+      .then(res => { if (!res.ok) throw new Error('Sales unavailable'); return res.json(); })
+
       .then(data => {
         const validOrders = Array.isArray(data)
-          ? data.filter((o: any) => o && o.status === 'Completed' && !isUnwantedTestOrder(o))
+          ? data
           : [];
         setOrders(validOrders);
+        setSalesUnavailable(!Array.isArray(data));
         setIsLoading(false);
       })
-      .catch(e => { console.error(e); setIsLoading(false); });
+      .catch(() => { setSalesUnavailable(true); setIsLoading(false); });
   }, [activeBranchId]); // Refetch when branch context changes!
 
   // Analytics Engine - Revenue strictly from eligible completed and paid transactions
-  const safeOrders = Array.isArray(orders) ? orders.filter((o: any) => !isUnwantedTestOrder(o)) : [];
+  const safeOrders = Array.isArray(orders) ? orders : [];
   const eligibleOrders = safeOrders.filter(isEligibleRevenueOrder);
   const totalRevenue = eligibleOrders.length > 0 ? eligibleOrders.reduce((sum, o) => sum + (o?.totalAmount || 0), 0) : 0;
-  
+
   // 1. Branch Performance (Only relevant if in 'global' view)
   const branchSales: Record<string, number> = {};
   eligibleOrders.forEach(o => {
@@ -65,10 +64,10 @@ export default function Analytics() {
     const dateLabel = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric' }).format(d);
     last7DaysData[dateLabel] = 0;
   }
-  
+
   eligibleOrders.forEach(o => {
-    if (o.createdAt) {
-      const d = parseUtcDate(o.createdAt);
+    if (salesReportingDate(o)) {
+      const d = parseUtcDate(salesReportingDate(o));
       if (d) {
         const dateStr = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric' }).format(d);
         if (last7DaysData[dateStr] !== undefined) {
@@ -99,8 +98,8 @@ export default function Analytics() {
     'Morning': 0, 'Afternoon': 0, 'Evening': 0, 'Late Night': 0
   };
   eligibleOrders.forEach(o => {
-    if (o.createdAt) {
-      const hour = getISTHour(o.createdAt);
+    if (salesReportingDate(o)) {
+      const hour = getISTHour(salesReportingDate(o));
       if (hour >= 6 && hour < 12) salesByTime['Morning'] += (o.totalAmount || 0);
       else if (hour >= 12 && hour < 17) salesByTime['Afternoon'] += (o.totalAmount || 0);
       else if (hour >= 17 && hour < 22) salesByTime['Evening'] += (o.totalAmount || 0);
@@ -108,6 +107,8 @@ export default function Analytics() {
     }
   });
   const timeChartData = Object.entries(salesByTime).map(([name, value]) => ({ name, value }));
+
+  if (salesUnavailable) return <div role="alert">Sales data unavailable.</div>;
 
   return (
     <div style={{ padding: '1rem', maxWidth: '1400px', margin: '0 auto', fontFamily: 'Inter, sans-serif' }}>

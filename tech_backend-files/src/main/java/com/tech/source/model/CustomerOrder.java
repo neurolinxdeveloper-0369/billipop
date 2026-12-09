@@ -36,6 +36,20 @@ public class CustomerOrder {
     private BigDecimal cgstApplied;
     private BigDecimal sgstApplied;
     private String posRequestHash;
+    @Column(length = 32)
+    private String registerCode;
+
+    public String getRegisterCode() { return registerCode; }
+    public void setRegisterCode(String registerCode) { this.registerCode = registerCode; }
+
+    @com.fasterxml.jackson.annotation.JsonProperty("salesStatus")
+    public String getSalesStatus() { return SalesRules.status(this); }
+
+    @com.fasterxml.jackson.annotation.JsonProperty("salesAt")
+    public String getSalesAt() {
+        LocalDateTime date = completedAt != null ? completedAt : createdAt;
+        return date == null ? null : date.toInstant(ZoneOffset.UTC).toString();
+    }
 
     public BigDecimal getCgstApplied() { return cgstApplied; }
     public void setCgstApplied(BigDecimal value) { cgstApplied = value; }

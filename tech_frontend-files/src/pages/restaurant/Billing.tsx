@@ -24,7 +24,6 @@ function invoiceTaxLines(order: { cgstApplied?: number; sgstApplied?: number; ta
 export default function RestaurantBilling() {
   const [orders, setOrders] = useState<any[]>([]);
   const [tables, setTables] = useState<any[]>([]);
-  const [purchases, setPurchases] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [activeTab, setActiveTab] = useState<'history' | 'reconciliation'>('history');
@@ -143,10 +142,9 @@ export default function RestaurantBilling() {
         if (!Array.isArray(orders)) throw new Error('Invalid invoice history');
         return orders;
       }),
-      Promise.resolve([]),
       apiFetch('https://api.rollintechno.in/api/settings').then(res => res.ok ? res.json() : null).catch(() => null),
       apiFetch('https://api.rollintechno.in/api/pos/tables').then(res => res.ok ? res.json() : []).catch(() => [])
-    ]).then(([o, p, sets, tbls]) => {
+    ]).then(([o, sets, tbls]) => {
       let effectiveTables: any[] = Array.isArray(tbls) && tbls.length > 0 ? tbls : [];
       try {
         const cachedTbls = localStorage.getItem('pos_restaurant_tables');
@@ -181,10 +179,7 @@ export default function RestaurantBilling() {
           tableName: resolved || ord.tableName || null
         };
       });
-
-      const validPurchases = Array.isArray(p) ? p : [];
       setOrders(normalizedOrders);
-      setPurchases(validPurchases);
       if (sets) {
         const cached = localStorage.getItem('pos_store_settings');
         let merged = sets;
@@ -1033,9 +1028,6 @@ export default function RestaurantBilling() {
 
           {activeTab === 'reconciliation' && (
             <EODReconciliation
-              orders={orders}
-              purchases={purchases}
-              settings={settings}
               onRefreshData={fetchData}
             />
           )}
