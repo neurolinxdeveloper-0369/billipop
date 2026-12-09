@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { apiFetch } from '../../api';
+import { apiFetch, makeIdempotencyKey } from '../../api';
+import { roundMoney, savePosOrder } from '../../utils/posOrder';
 import {
   isTodayIST,
   formatISTDateTime,
@@ -224,7 +225,7 @@ export default function Dashboard() {
         rawDate: o.isoDate || o.createdAt,
         amount: Number(o.totalAmount || 0),
         status: o.status || 'Completed',
-        paymentMethod: o.paymentMethod || 'UPI'
+        paymentMethod: o.paymentMethod || 'Unpaid'
       });
     });
 
@@ -250,7 +251,7 @@ export default function Dashboard() {
             rawDate: o.createdAt,
             amount: Number(o.totalAmount || 0),
             status: o.status || 'Completed',
-            paymentMethod: o.paymentMethod || 'UPI'
+            paymentMethod: o.paymentMethod || 'Unpaid'
           });
         }
       });
@@ -272,7 +273,7 @@ export default function Dashboard() {
             rawDate: o.createdAt || o.time,
             amount: Number(o.amount || 0),
             status: o.status || 'Completed',
-            paymentMethod: o.paymentMethod || 'UPI'
+            paymentMethod: o.paymentMethod || 'Unpaid'
           });
         }
       });
@@ -546,18 +547,22 @@ export default function Dashboard() {
     );
   };
 
-  const cartSubtotal = cart.reduce((sum, item) => sum + item.dish.price * item.quantity, 0);
+  const cartSubtotal = roundMoney(cart.reduce((sum, item) => sum + roundMoney(item.dish.price) * item.quantity, 0));
   const defaultDiscountRate = storeSettings?.defaultDiscount !== undefined ? Number(storeSettings.defaultDiscount) : (storeSettings?.discountPercent !== undefined ? Number(storeSettings.discountPercent) : 0);
-  const discountAmount = Number((cartSubtotal * (defaultDiscountRate / 100)).toFixed(2));
-  const subtotalAfterDiscount = cartSubtotal - discountAmount;
+  const discountAmount = roundMoney(cartSubtotal * (defaultDiscountRate / 100));
+  const subtotalAfterDiscount = roundMoney(cartSubtotal - discountAmount);
   const cgstRate = storeSettings?.cgstRate !== undefined ? Number(storeSettings.cgstRate) : ((storeSettings?.defaultTaxRate ?? storeSettings?.taxRate ?? 5.0) / 2);
   const sgstRate = storeSettings?.sgstRate !== undefined ? Number(storeSettings.sgstRate) : ((storeSettings?.defaultTaxRate ?? storeSettings?.taxRate ?? 5.0) / 2);
-  const cgstAmount = Number((subtotalAfterDiscount * (cgstRate / 100)).toFixed(2));
-  const sgstAmount = Number((subtotalAfterDiscount * (sgstRate / 100)).toFixed(2));
+  const cgstAmount = roundMoney(subtotalAfterDiscount * (cgstRate / 100));
+  const sgstAmount = roundMoney(subtotalAfterDiscount * (sgstRate / 100));
   const taxAmount = Number((cgstAmount + sgstAmount).toFixed(2));
   const cartTotal = Number((subtotalAfterDiscount + taxAmount).toFixed(2));
 
+  const orderWriteInFlight = useRef(false);
+  const pendingOrderNumbers = useRef<Record<string, string>>({});
+
   const handlePlaceOrderSubmit = async (status: 'Completed' | 'Parked' = 'Completed') => {
+    if (orderWriteInFlight.current) return;
     if (cart.length === 0) {
       alert('Please add at least one dish to the cart.');
       return;
@@ -570,66 +575,35 @@ export default function Dashboard() {
     const currentTable = tables.find(t => t.id === selectedTableId);
     const tableName = selectedOrderType === 'Dine-In' ? (currentTable?.tableName || 'Table') : undefined;
 
+    const scope = JSON.stringify([localStorage.getItem('activeBranchId'), selectedOrderType, selectedTableId]);
+    pendingOrderNumbers.current[scope] ??= makeIdempotencyKey('ORD');
+    orderWriteInFlight.current = true;
     setIsSubmittingOrder(true);
     try {
-      const payload = {
+      const createdOrder = await savePosOrder({
+        orderNumber: pendingOrderNumbers.current[scope],
         orderType: selectedOrderType,
         tableId: selectedOrderType === 'Dine-In' ? selectedTableId : null,
-        totalAmount: cartTotal,
-        taxApplied: taxAmount,
-        discountApplied: discountAmount,
-        paymentMethod: status === 'Parked' ? null : paymentMethod,
-        status: status,
+        expectedTotal: status === 'Completed' ? cartTotal.toFixed(2) : undefined,
+        paymentMethod: status === 'Completed' ? paymentMethod : undefined,
+        status,
         kitchenStatus: 'Pending',
-        items: cart.map(item => ({
-          dishId: item.dish.id,
-          quantity: item.quantity
-        }))
-      };
+        items: cart.map(item => ({ dishId: item.dish.id, quantity: item.quantity })),
+      });
+      if (status !== 'Parked' || selectedOrderType === 'Dine-In') delete pendingOrderNumbers.current[scope];
 
-      let createdOrder: any = null;
-      try {
-        const res = await apiFetch('/api/pos/orders', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        if (res.ok) {
-          createdOrder = await res.json().catch(() => null);
-        } else {
-          let errText = `Server returned status ${res.status}`;
-          try {
-            const errData = await res.json();
-            if (errData.message) errText = errData.message;
-          } catch (e) {}
-          setOrderToast({
-            message: `Failed to place order: ${errText}`,
-            type: 'error'
-          });
-          setTimeout(() => setOrderToast(null), 4000);
-          return;
-        }
-      } catch (e: any) {
-        setOrderToast({
-          message: `Network error placing order: ${e.message || 'Server unreachable'}`,
-          type: 'error'
-        });
-        setTimeout(() => setOrderToast(null), 4000);
-        return;
-      }
-
-      const orderNumber = createdOrder?.orderNumber || `ORD-${Date.now().toString().slice(-4)}`;
+      const orderNumber = createdOrder.orderNumber;
       const orderRecord = {
-        id: createdOrder?.id || Date.now(),
-        orderNumber: orderNumber,
+        id: createdOrder.id,
+        orderNumber,
         orderType: selectedOrderType,
-        tableName: tableName,
-        items: cart.map(c => ({ name: c.dish.name, quantity: c.quantity, price: c.dish.price })),
-        totalAmount: cartTotal,
-        paymentMethod: status === 'Parked' ? 'Unpaid' : paymentMethod,
-        status: status,
-        createdAt: new Date().toISOString(),
-        isoDate: new Date().toISOString()
+        tableName,
+        items: createdOrder.items.map(item => ({ name: item.dishName, quantity: item.quantity, price: item.price })),
+        totalAmount: createdOrder.totalAmount,
+        paymentMethod: createdOrder.paymentMethod || 'Unpaid',
+        status: createdOrder.status,
+        createdAt: createdOrder.createdAt,
+        isoDate: createdOrder.completedAt || createdOrder.createdAt,
       };
 
       // Store active table order if parked, or pos_recent_orders if completed/placed
@@ -663,7 +637,7 @@ export default function Dashboard() {
           const cachedTables = localStorage.getItem('floor_tables_1');
           if (cachedTables) {
             const parsed = JSON.parse(cachedTables);
-            const updated = parsed.map((t: any) => t.id === selectedTableId ? { ...t, status: 'Occupied' } : t);
+            const updated = parsed.map((t: any) => t.id === selectedTableId ? { ...t, status: createdOrder.tableStatus ?? t.status } : t);
             localStorage.setItem('floor_tables_1', JSON.stringify(updated));
           }
         } catch (e) {}
@@ -680,13 +654,14 @@ export default function Dashboard() {
       });
       setTimeout(() => setOrderToast(null), 4000);
       setShowOrderModal(false);
-      setCart([]);
+      if (status !== 'Parked' || selectedOrderType === 'Dine-In') setCart([]);
       fetchStats();
     } catch (err) {
       console.error('Order submission error:', err);
-      setOrderToast({ message: 'Error placing order.', type: 'error' });
+      setOrderToast({ message: err instanceof Error ? err.message : 'Could not save order.', type: 'error' });
       setTimeout(() => setOrderToast(null), 4000);
     } finally {
+      orderWriteInFlight.current = false;
       setIsSubmittingOrder(false);
     }
   };
@@ -1266,7 +1241,7 @@ export default function Dashboard() {
 
                     {/* Payment Method */}
                     <td style={{ padding: '1rem 1.75rem', color: '#475569', fontSize: '0.8125rem', fontWeight: 600 }}>
-                      {order.paymentMethod || 'UPI'}
+                      {order.paymentMethod || 'Unpaid'}
                     </td>
 
                     {/* Amount */}

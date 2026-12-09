@@ -7,6 +7,8 @@ import java.time.LocalDateTime;
 @Entity
 @Table(name = "payment_transactions")
 public class PaymentTransaction {
+    public static final String RECORDED_MANUALLY = "RECORDED_MANUALLY";
+    public static final String MANUAL_REFUND_RECORDED = "MANUAL_REFUND_RECORDED";
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
@@ -16,7 +18,7 @@ public class PaymentTransaction {
     private CustomerOrder order;
 
     @Column(nullable = false)
-    private String gateway; // e.g. "STRIPE", "RAZORPAY", "CASH"
+    private String gateway; // Manual tender method or external processor identifier
 
     private String transactionId; // Gateway transaction ID
 
@@ -24,7 +26,7 @@ public class PaymentTransaction {
     private BigDecimal amount;
 
     @Column(nullable = false)
-    private String status = "PENDING"; // PENDING, COMPLETED, FAILED, REFUNDED
+    private String status = "PENDING";
 
     @Column(nullable = false)
     private LocalDateTime createdAt = LocalDateTime.now();

@@ -7,9 +7,11 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import java.math.BigDecimal;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.tech.source.service.PosOrderAmounts;
+import java.security.MessageDigest;
 import java.util.*;
-import java.util.stream.Collectors;
-import java.time.Year;
 
 @RestController
 @RequestMapping("/api/pos")
@@ -21,6 +23,14 @@ public class PosController {
     @Autowired private CustomerOrderRepository orderRepo;
     @Autowired private UserRepository userRepo;
     @Autowired private CompanyRepository companyRepo;
+    @Autowired private RestaurantSettingsRepository settingsRepo;
+    @Autowired private PaymentTransactionRepository paymentRepo;
+    @Autowired private InvAuditLogRepository invoiceAuditRepo;
+
+    private static final List<String> OPEN_ORDER_STATUSES =
+            List.of("Parked", "Active", "Pending", "Running", "Preparing", "Kitchen", "Served", "Ordered");
+    private static final ObjectMapper POS_REQUEST_MAPPER = new ObjectMapper()
+            .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
     @Autowired private EmployeeRepository employeeRepo;
     @Autowired private com.tech.source.service.OrderPlacementService orderPlacementService;
     @Autowired(required = false) private com.tech.source.service.InventoryRecipeProductionService recipeProductionService;
@@ -89,20 +99,20 @@ public class PosController {
             }
         }
 
-        for (RestaurantTable t : tables) {
-            if (occupiedTableIds.contains(t.getId())) {
-                if (!"Occupied".equalsIgnoreCase(t.getStatus())) {
-                    t.setStatus("Occupied");
-                    tableRepo.save(t);
-                }
-            } else if (!"Reserved".equalsIgnoreCase(t.getStatus()) && "Occupied".equalsIgnoreCase(t.getStatus())) {
-                // Table was lingering as Occupied despite having 0 active orders in the database
-                t.setStatus("Free");
-                tableRepo.save(t);
-            }
-        }
+        // Derive occupancy for legacy rows without mutating a table during a read.
+        return ResponseEntity.ok(tables.stream().map(table -> {
+            Map<String, Object> view = new LinkedHashMap<>();
+            view.put("id", table.getId());
+            view.put("tableName", table.getTableName());
+            view.put("capacity", table.getCapacity());
+            view.put("floor", table.getFloor());
+            view.put("position", table.getPosition());
+            String status = occupiedTableIds.contains(table.getId()) ? "Occupied"
+                    : ("Occupied".equalsIgnoreCase(table.getStatus()) ? "Free" : table.getStatus());
+            view.put("status", status);
+            return view;
+        }).toList());
 
-        return ResponseEntity.ok(tables);
     }
 
     @PostMapping("/tables/configure")
@@ -165,10 +175,12 @@ public class PosController {
     }
 
     @PutMapping("/tables/{id}/status")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> updateTableStatus(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
         Company company = getUserCompany();
         if (company == null) return ResponseEntity.status(403).body(java.util.Map.of("message", "Company not found for user: " + SecurityContextHolder.getContext().getAuthentication().getName()));
         
+        companyRepo.lockForPosWrite(company.getId());
         return tableRepo.findById(id).map(table -> {
             if (!table.getCompany().getId().equals(company.getId())) {
                 return ResponseEntity.status(403).body(java.util.Map.of("message", "Unauthorized"));
@@ -216,41 +228,6 @@ public class PosController {
         }).orElse(ResponseEntity.notFound().build());
     }
     
-    private synchronized String generateUniqueOrderNumber(Company company) {
-        String yearPrefix = String.valueOf(Year.now().getValue()).substring(2);
-        int nextSeq = 1;
-        try {
-            CustomerOrder lastMatching = orderRepo.findTopByOrderNumberStartingWithOrderByIdDesc(yearPrefix);
-            if (lastMatching != null && lastMatching.getOrderNumber() != null && lastMatching.getOrderNumber().startsWith(yearPrefix)) {
-                String numPart = lastMatching.getOrderNumber().substring(yearPrefix.length());
-                StringBuilder digits = new StringBuilder();
-                for (char c : numPart.toCharArray()) {
-                    if (Character.isDigit(c)) digits.append(c);
-                    else break;
-                }
-                if (digits.length() > 0) {
-                    try {
-                        nextSeq = Integer.parseInt(digits.toString()) + 1;
-                    } catch (Exception ignored) {}
-                }
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-
-        String candidate = yearPrefix + String.format("%04d", nextSeq);
-        int attempts = 0;
-        while (orderRepo.existsByOrderNumber(candidate) && attempts < 10000) {
-            nextSeq++;
-            candidate = yearPrefix + String.format("%04d", nextSeq);
-            attempts++;
-        }
-        if (orderRepo.existsByOrderNumber(candidate)) {
-            candidate = yearPrefix + System.currentTimeMillis();
-        }
-        return candidate;
-    }
-
     @PostMapping("/orders")
     @org.springframework.transaction.annotation.Transactional(rollbackFor = Exception.class)
     public ResponseEntity<?> createOrder(@RequestBody Map<String, Object> payload) {
@@ -258,108 +235,90 @@ public class PosController {
             Company company = getUserCompany();
             if (company == null) return ResponseEntity.status(403).body(java.util.Map.of("message", "Company not found for user: " + SecurityContextHolder.getContext().getAuthentication().getName()));
             
-            String orderType = (String) payload.getOrDefault("orderType", "Dine-In");
-            Long reqTableId = null;
-            if (payload.get("tableId") != null && !payload.get("tableId").toString().isEmpty()) {
-                try { reqTableId = Long.parseLong(payload.get("tableId").toString()); } catch (Exception ignored) {}
+            companyRepo.lockForPosWrite(company.getId());
+            String orderType = String.valueOf(payload.getOrDefault("orderType", "Dine-In"));
+            String requestedStatus = String.valueOf(payload.getOrDefault("status", "Parked"));
+            boolean settling = "Completed".equalsIgnoreCase(requestedStatus) || "Paid".equalsIgnoreCase(requestedStatus);
+            if (!settling && !"Parked".equalsIgnoreCase(requestedStatus) && !"Pending".equalsIgnoreCase(requestedStatus)) {
+                return ResponseEntity.badRequest().body(Map.of("message", "POS orders must be parked or settled."));
             }
 
-            CustomerOrder order = null;
-            // 1. Try to find existing ongoing order by orderNumber if provided
-            if (payload.containsKey("orderNumber") && payload.get("orderNumber") != null) {
-                String reqOrderNum = payload.get("orderNumber").toString().trim();
-                if (!reqOrderNum.isEmpty()) {
-                    order = orderRepo.findTopByCompanyAndOrderNumber(company, reqOrderNum);
+            RestaurantTable table = null;
+            if ("Dine-In".equalsIgnoreCase(orderType)) {
+                Long tableId = Long.parseLong(String.valueOf(payload.get("tableId")));
+                table = tableRepo.findByIdAndCompany(tableId, company).orElse(null);
+                if (table == null) {
+                    return ResponseEntity.badRequest().body(Map.of("message", "Selected table is not available for this restaurant."));
                 }
             }
 
-            // 2. If not found by orderNumber and order is Dine-In, check if table already has an active ongoing session
-            if (order == null && "Dine-In".equalsIgnoreCase(orderType) && reqTableId != null) {
-                RestaurantTable tbl = tableRepo.findByIdAndCompany(reqTableId, company).orElse(null);
-                if (tbl != null) {
-                    order = orderRepo.findTopByCompanyAndRestaurantTableAndStatusInOrderByIdDesc(
-                        company, tbl, List.of("Parked", "Active", "Pending", "Running", "Preparing", "Kitchen", "Served", "Ordered")
-                    );
-                }
+            String orderNumber = Objects.toString(payload.get("orderNumber"), "").trim();
+            if (orderNumber.isEmpty() || orderNumber.length() > 80) {
+                return ResponseEntity.badRequest().body(Map.of("message", "A stable order number is required to save or retry a POS bill."));
             }
-
-            boolean isExisting = (order != null);
-            if (!isExisting) {
-                order = new CustomerOrder();
-                order.setCompany(company);
-                order.setCreatedAt(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
-                if (payload.containsKey("orderNumber") && payload.get("orderNumber") != null && !payload.get("orderNumber").toString().trim().isEmpty()) {
-                    order.setOrderNumber(payload.get("orderNumber").toString().trim());
-                } else {
-                    order.setOrderNumber(generateUniqueOrderNumber(company));
-                }
-            }
-
-            order.setOrderType(orderType);
-            order.setTotalAmount(new BigDecimal(payload.getOrDefault("totalAmount", "0").toString()));
-            if (payload.containsKey("paymentMethod") && payload.get("paymentMethod") != null) {
-                order.setPaymentMethod(payload.get("paymentMethod").toString());
-            }
-            order.setTaxApplied(new BigDecimal(payload.getOrDefault("taxApplied", "0").toString()));
-            order.setDiscountApplied(new BigDecimal(payload.getOrDefault("discountApplied", "0").toString()));
-            
-            if (payload.containsKey("status") && payload.get("status") != null) {
-                String newStatus = payload.get("status").toString();
-                if ("Completed".equalsIgnoreCase(newStatus) || "Paid".equalsIgnoreCase(newStatus)) {
-                    if (order.getPaymentMethod() == null || order.getPaymentMethod().trim().isEmpty()) {
-                        return ResponseEntity.badRequest().body(java.util.Map.of("message", "Payment method is required to settle and complete an order."));
-                    }
-                    if (order.getCompletedAt() == null) {
-                        order.setCompletedAt(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
-                    }
-                }
-                order.setStatus(newStatus);
-            } else if (!isExisting) {
-                order.setStatus("Pending");
-            }
-            if (payload.containsKey("kitchenStatus") && payload.get("kitchenStatus") != null) {
-                order.setKitchenStatus(payload.get("kitchenStatus").toString());
-            } else if (!isExisting) {
-                order.setKitchenStatus("Pending");
-            }
-            if (payload.containsKey("notes") && payload.get("notes") != null) {
-                order.setNotes(payload.get("notes").toString());
-            }
-
             Long branchId = getBranchId();
             if (branchId == null && payload.get("branchId") != null) {
-                try { branchId = Long.parseLong(payload.get("branchId").toString()); } catch (Exception e) {}
+                branchId = Long.parseLong(payload.get("branchId").toString());
             }
-            if (branchId != null) {
-                Branch branch = branchRepo.findById(branchId).orElse(null);
-                if (branch == null || branch.getCompany() == null || !branch.getCompany().getId().equals(company.getId())) {
-                    return ResponseEntity.status(403).body(Map.of("message", "Cross-company branch access denied."));
-                }
-                order.setBranch(branch);
+            Branch branch = branchId == null ? null : branchRepo.findById(branchId).orElse(null);
+            if (branchId != null && (branch == null || branch.getCompany() == null
+                    || !branch.getCompany().getId().equals(company.getId()))) {
+                return ResponseEntity.status(403).body(Map.of("message", "Cross-company branch access denied."));
             }
 
-            if ("Dine-In".equalsIgnoreCase(orderType) && reqTableId != null) {
-                RestaurantTable table = tableRepo.findByIdAndCompany(reqTableId, company).orElse(null);
-                if (table == null) {
-                    return ResponseEntity.badRequest().body(Map.of("message", "Selected table was not found for this restaurant. Refresh the table list and try again."));
+            String requestHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(POS_REQUEST_MAPPER.writeValueAsBytes(payload)));
+            CustomerOrder order = orderRepo.findTopByCompanyAndOrderNumber(company, orderNumber);
+            if (order != null) {
+                Long existingBranch = order.getBranch() == null ? null : order.getBranch().getId();
+                if (branchId != null && existingBranch != null && !branchId.equals(existingBranch)
+                        || !Objects.equals(table == null ? null : table.getId(),
+                                order.getRestaurantTable() == null ? null : order.getRestaurantTable().getId())
+                        || !orderType.equalsIgnoreCase(order.getOrderType())) {
+                    return ResponseEntity.status(409).body(Map.of("message", "This order belongs to another table, branch, or order type."));
                 }
-                order.setRestaurantTable(table);
-            } else if ("Delivery".equalsIgnoreCase(orderType)) {
+                if (requestHash.equals(order.getPosRequestHash()) && ("Completed".equals(order.getStatus()) || OPEN_ORDER_STATUSES.contains(order.getStatus()))) {
+                    return ResponseEntity.ok(posOrderResponse(order));
+                }
+                if (!OPEN_ORDER_STATUSES.contains(order.getStatus())) {
+                    return ResponseEntity.status(409).body(Map.of("message", "This bill is already closed. Refresh the order before continuing."));
+                }
+            } else if (table != null) {
+                CustomerOrder active = orderRepo.findTopByCompanyAndRestaurantTableAndStatusInOrderByIdDesc(
+                        company, table, OPEN_ORDER_STATUSES);
+                if (active != null) {
+                    return ResponseEntity.status(409).body(Map.of("message", "This table already has an open bill. Reopen the bill to continue."));
+                }
+            }
+
+            if (order == null) {
+                order = new CustomerOrder();
+                order.setCompany(company);
+                order.setOrderNumber(orderNumber);
+                order.setCreatedAt(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
+            }
+            order.setOrderType(orderType);
+            order.setStatus(settling ? "Completed" : ("Parked".equalsIgnoreCase(requestedStatus) ? "Parked" : "Pending"));
+            order.setRestaurantTable(table);
+            if (branch != null) order.setBranch(branch);
+            if (payload.get("kitchenStatus") != null) order.setKitchenStatus(payload.get("kitchenStatus").toString());
+            if (payload.get("notes") != null) order.setNotes(payload.get("notes").toString());
+            if ("Delivery".equalsIgnoreCase(orderType)) {
                 String custName = payload.get("customerName") != null ? payload.get("customerName").toString().trim() : "";
                 if (custName.isEmpty()) {
-                    return ResponseEntity.badRequest().body(java.util.Map.of("message", "Customer name is required for delivery orders."));
+                    throw new IllegalArgumentException("Customer name is required for delivery orders.");
                 }
                 order.setCustomerName(custName);
 
                 String custPhone = payload.get("customerPhone") != null ? payload.get("customerPhone").toString().trim() : "";
                 if (custPhone.isEmpty()) {
-                    return ResponseEntity.badRequest().body(java.util.Map.of("message", "Customer contact number is required for delivery orders."));
+                    throw new IllegalArgumentException("Customer contact number is required for delivery orders.");
                 }
                 order.setCustomerPhone(custPhone);
 
                 String delivAddr = payload.get("deliveryAddress") != null ? payload.get("deliveryAddress").toString().trim() : "";
                 if (delivAddr.isEmpty()) {
-                    return ResponseEntity.badRequest().body(java.util.Map.of("message", "Delivery address is required for delivery orders."));
+                    throw new IllegalArgumentException("Delivery address is required for delivery orders.");
                 }
                 order.setDeliveryAddress(delivAddr);
 
@@ -410,59 +369,61 @@ public class PosController {
                 }
             }
 
-            if (payload.containsKey("items") && payload.get("items") instanceof List) {
-                List<Map<String, Object>> itemsList = (List<Map<String, Object>>) payload.get("items");
-                List<OrderItem> currentItems = order.getItems() != null ? order.getItems() : new java.util.ArrayList<>();
-                for (Map<String, Object> itemData : itemsList) {
-                    if (itemData.get("dishId") != null) {
-                        try {
-                            Long dishId = Long.parseLong(itemData.get("dishId").toString());
-                            int qty = itemData.containsKey("quantity") ? Integer.parseInt(itemData.get("quantity").toString()) : 1;
-                            
-                            OrderItem existingItem = currentItems.stream()
-                                .filter(it -> it.getDish() != null && it.getDish().getId().equals(dishId))
-                                .findFirst().orElse(null);
-
-                            if (existingItem != null) {
-                                existingItem.setQuantity(qty);
-                                if (itemData.containsKey("notes") && itemData.get("notes") != null) {
-                                    existingItem.setNotes(itemData.get("notes").toString());
-                                }
-                            } else {
-                                Dish dish = dishRepo.findById(dishId).orElse(null);
-                                if (dish != null && dish.getCompany() != null && dish.getCompany().getId().equals(company.getId())) {
-                                    OrderItem item = new OrderItem();
-                                    item.setOrder(order);
-                                    item.setDish(dish);
-                                    item.setDishName(dish.getName());
-                                    item.setQuantity(qty);
-                                    item.setPrice(dish.getPrice() != null ? dish.getPrice() : BigDecimal.ZERO);
-                                    if (itemData.containsKey("notes") && itemData.get("notes") != null) {
-                                        item.setNotes(itemData.get("notes").toString());
-                                    }
-                                    currentItems.add(item);
-                                }
-                            }
-                        } catch (Exception e) {
-                            e.printStackTrace();
-                        }
-                    }
-                }
-                order.setItems(currentItems);
+            List<OrderItem> items = PosOrderAmounts.buildItems(payload, company, order, dishRepo);
+            RestaurantSettings settings = settingsRepo.findByCompany(company).orElseGet(RestaurantSettings::new);
+            PosOrderAmounts.calculate(order, items, settings);
+            if (settling && payload.get("expectedTotal") != null
+                    && PosOrderAmounts.money(new BigDecimal(payload.get("expectedTotal").toString())).compareTo(order.getTotalAmount()) != 0) {
+                markPosRollback();
+                return ResponseEntity.status(409).body(Map.of("message", "The current bill total is ₹" + order.getTotalAmount()
+                        + ". Refresh menu prices and tax settings before collecting payment."));
             }
-            
-            // Persist order & manage table status transactionally inside orderPlacementService
-            order = orderPlacementService.saveOrder(order);
-            syncInventoryForOrderLifecycle(order, "POS order update");
 
-            return ResponseEntity.ok(order);
-        } catch (Exception e) {
-            e.printStackTrace();
-            return ResponseEntity.status(500).body(java.util.Map.of(
-                "message", "Failed to place order: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()),
-                "error", e.getClass().getName()
-            ));
+            List<PaymentTransaction> tenders = settling ? PosOrderAmounts.manualTenders(order, payload) : List.of();
+            if (settling) order.setCompletedAt(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
+            if (order.getItems() == null) {
+                order.setItems(items);
+            } else {
+                order.getItems().clear();
+                order.getItems().addAll(items);
+            }
+            order.setPosRequestHash(requestHash);
+            order = orderPlacementService.saveOrder(order);
+            if (!tenders.isEmpty()) paymentRepo.saveAll(tenders);
+            syncInventoryForOrderLifecycle(order, "POS settlement");
+            return ResponseEntity.ok(posOrderResponse(order));
+        } catch (IllegalArgumentException ex) {
+            markPosRollback();
+            return ResponseEntity.badRequest().body(Map.of("message", ex.getMessage()));
+        } catch (Exception ex) {
+            markPosRollback();
+            return ResponseEntity.internalServerError().body(Map.of("message", "Could not save the bill. Retry the same order."));
         }
+    }
+
+    private void markPosRollback() {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            org.springframework.transaction.interceptor.TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+        }
+    }
+
+    private Map<String, Object> posOrderResponse(CustomerOrder order) {
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("id", order.getId());
+        response.put("orderNumber", order.getOrderNumber());
+        response.put("status", order.getStatus());
+        response.put("createdAt", order.getCreatedAt());
+        response.put("completedAt", order.getCompletedAt());
+        response.put("totalAmount", order.getTotalAmount());
+        response.put("discountApplied", order.getDiscountApplied());
+        response.put("taxApplied", order.getTaxApplied());
+        response.put("cgstApplied", order.getCgstApplied());
+        response.put("sgstApplied", order.getSgstApplied());
+        response.put("paymentMethod", order.getPaymentMethod());
+        response.put("tableStatus", order.getRestaurantTable() == null ? null : order.getRestaurantTable().getStatus());
+        response.put("items", (order.getItems() == null ? List.<OrderItem>of() : order.getItems()).stream().map(item -> Map.of(
+                "dishName", item.getDishName(), "quantity", item.getQuantity(), "price", item.getPrice())).toList());
+        return response;
     }
 
     @GetMapping("/orders/all")
@@ -490,113 +451,28 @@ public class PosController {
         return ResponseEntity.ok(list);
     }
 
-    @DeleteMapping("/orders/all")
-    @PostMapping("/orders/clear-all")
-    @org.springframework.transaction.annotation.Transactional
-    public ResponseEntity<?> clearAllOrders() {
-        Company company = getUserCompany();
-        if (company == null) return ResponseEntity.status(403).body(java.util.Map.of("message", "Company not found for user"));
-        Long companyId = company.getId();
-        Long branchId = getBranchId();
-
-        try {
-            if (branchId != null) {
-                jdbcTemplate.update("UPDATE restaurant_tables SET status = 'Available' WHERE company_id = ? AND branch_id = ?", companyId, branchId);
-                jdbcTemplate.update("DELETE FROM payment_transactions WHERE order_id IN (SELECT id FROM customer_orders WHERE company_id = ? AND branch_id = ?)", companyId, branchId);
-                jdbcTemplate.update("DELETE FROM order_items WHERE order_id IN (SELECT id FROM customer_orders WHERE company_id = ? AND branch_id = ?)", companyId, branchId);
-                int deleted = jdbcTemplate.update("DELETE FROM customer_orders WHERE company_id = ? AND branch_id = ?", companyId, branchId);
-                return ResponseEntity.ok(java.util.Map.of("message", "All order history successfully cleared", "deletedCount", deleted));
-            } else {
-                jdbcTemplate.update("UPDATE restaurant_tables SET status = 'Available' WHERE company_id = ?", companyId);
-                jdbcTemplate.update("DELETE FROM payment_transactions WHERE order_id IN (SELECT id FROM customer_orders WHERE company_id = ?)", companyId);
-                jdbcTemplate.update("DELETE FROM order_items WHERE order_id IN (SELECT id FROM customer_orders WHERE company_id = ?)", companyId);
-                int deleted = jdbcTemplate.update("DELETE FROM customer_orders WHERE company_id = ?", companyId);
-                return ResponseEntity.ok(java.util.Map.of("message", "All order history successfully cleared", "deletedCount", deleted));
-            }
-        } catch (Exception e) {
-            return ResponseEntity.status(500).body(java.util.Map.of("message", "Failed to clear order history: " + e.getMessage()));
-        }
+    @DeleteMapping({"/orders/all", "/orders/{idOrNumber}"})
+    public ResponseEntity<?> invoiceDeletionDisabled() {
+        return ResponseEntity.status(405).body(Map.of("message", "Invoices are retained. Use the authorized void or refund action."));
     }
 
-    @DeleteMapping("/orders/{idOrNumber}")
-    @org.springframework.transaction.annotation.Transactional
-    public ResponseEntity<?> deleteOrder(@PathVariable String idOrNumber) {
-        Company company = getUserCompany();
-        if (company == null) return ResponseEntity.status(403).body(Map.of("message", "Company not found"));
-        Long companyId = company.getId();
-
-        String cleanNumber = idOrNumber.startsWith("#") ? idOrNumber.substring(1).trim() : idOrNumber.trim();
-        List<Long> orderIds = jdbcTemplate.queryForList(
-                "SELECT id FROM customer_orders WHERE company_id = ? AND (order_number = ? OR CAST(id AS TEXT) = ?)",
-                Long.class,
-                companyId, cleanNumber, cleanNumber
-        );
-
-        if (orderIds.isEmpty()) {
-            return ResponseEntity.badRequest().body(Map.of("message", "Order not found"));
-        }
-
-        String idList = orderIds.stream().map(String::valueOf).collect(Collectors.joining(","));
-        jdbcTemplate.update("DELETE FROM payment_transactions WHERE order_id IN (" + idList + ")");
-        jdbcTemplate.update("DELETE FROM order_items WHERE order_id IN (" + idList + ")");
-        jdbcTemplate.update("UPDATE restaurant_tables SET status = 'Available' WHERE id IN (SELECT restaurant_table_id FROM customer_orders WHERE id IN (" + idList + ") AND restaurant_table_id IS NOT NULL)");
-        int deleted = jdbcTemplate.update("DELETE FROM customer_orders WHERE id IN (" + idList + ")");
-
-        return ResponseEntity.ok(Map.of("success", true, "message", "Order and invoice deleted successfully", "deletedCount", deleted));
-    }
-
-    @PostMapping("/orders/delete-multiple")
-    @org.springframework.transaction.annotation.Transactional
-    public ResponseEntity<?> deleteMultipleOrders(@RequestBody Map<String, Object> payload) {
-        Company company = getUserCompany();
-        if (company == null) return ResponseEntity.status(403).body(Map.of("message", "Company not found"));
-        Long companyId = company.getId();
-
-        List<?> orderNumbers = (List<?>) payload.getOrDefault("orderNumbers", payload.get("orderIds"));
-        if (orderNumbers == null || orderNumbers.isEmpty()) {
-            return ResponseEntity.badRequest().body(Map.of("message", "orderNumbers list is required"));
-        }
-
-        List<Long> orderIds = new ArrayList<>();
-        for (Object it : orderNumbers) {
-            String str = it.toString().trim();
-            if (str.startsWith("#")) str = str.substring(1).trim();
-            List<Long> ids = jdbcTemplate.queryForList(
-                    "SELECT id FROM customer_orders WHERE company_id = ? AND (order_number = ? OR CAST(id AS TEXT) = ?)",
-                    Long.class,
-                    companyId, str, str
-            );
-            orderIds.addAll(ids);
-        }
-
-        if (orderIds.isEmpty()) {
-            return ResponseEntity.ok(Map.of("message", "No matching orders found", "deletedCount", 0));
-        }
-
-        Set<Long> uniqueIds = new HashSet<>(orderIds);
-        String idList = uniqueIds.stream().map(String::valueOf).collect(Collectors.joining(","));
-
-        jdbcTemplate.update("DELETE FROM payment_transactions WHERE order_id IN (" + idList + ")");
-        jdbcTemplate.update("DELETE FROM order_items WHERE order_id IN (" + idList + ")");
-        jdbcTemplate.update("UPDATE restaurant_tables SET status = 'Available' WHERE id IN (SELECT restaurant_table_id FROM customer_orders WHERE id IN (" + idList + ") AND restaurant_table_id IS NOT NULL)");
-        int deleted = jdbcTemplate.update("DELETE FROM customer_orders WHERE id IN (" + idList + ")");
-
-        return ResponseEntity.ok(Map.of("success", true, "deletedCount", deleted));
+    @PostMapping({"/orders/clear-all", "/orders/delete-multiple"})
+    public ResponseEntity<?> bulkInvoiceDeletionDisabled() {
+        return invoiceDeletionDisabled();
     }
 
     @PutMapping("/orders/{id}/kitchen-status")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> updateKitchenStatus(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
         Company company = getUserCompany();
         if (company == null) return ResponseEntity.status(403).body(Map.of("message", "Company not found"));
+        companyRepo.lockForPosWrite(company.getId());
         return orderRepo.findById(id).map(order -> {
             if (!order.getCompany().getId().equals(company.getId())) return ResponseEntity.status(403).body(Map.of("message", "Unauthorized"));
             if (payload.containsKey("kitchenStatus") && payload.get("kitchenStatus") != null) {
                 String kStatus = payload.get("kitchenStatus").toString();
                 order.setKitchenStatus(kStatus);
                 urbanPiperService.notifyKitchenStatusChange(order, kStatus);
-                if ("Completed".equalsIgnoreCase(kStatus) && "Pending".equalsIgnoreCase(order.getStatus())) {
-                    order.setStatus("Completed");
-                }
                 if ("Delivery".equalsIgnoreCase(order.getOrderType())) {
                     if ("Preparing".equalsIgnoreCase(kStatus) && ("Order Placed".equalsIgnoreCase(order.getDeliveryStatus()) || order.getDeliveryStatus() == null)) {
                         order.setDeliveryStatus("Preparing");
@@ -605,73 +481,121 @@ public class PosController {
                     }
                 }
             }
-            if (payload.containsKey("status") && payload.get("status") != null) {
-                String newStatus = payload.get("status").toString();
-                order.setStatus(newStatus);
-            }
             if (payload.containsKey("notes") && payload.get("notes") != null) {
                 order.setNotes(payload.get("notes").toString());
             }
             CustomerOrder saved = orderRepo.save(order);
-            syncInventoryForOrderLifecycle(saved, "Kitchen status update");
+
             return ResponseEntity.ok(saved);
         }).orElse(ResponseEntity.notFound().build());
     }
 
     @PutMapping("/orders/{id}/status")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> updateOrderStatus(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
         Company company = getUserCompany();
         if (company == null) return ResponseEntity.status(403).body(Map.of("message", "Company not found"));
+        companyRepo.lockForPosWrite(company.getId());
         return orderRepo.findById(id).map(order -> {
             if (!order.getCompany().getId().equals(company.getId())) return ResponseEntity.status(403).body(Map.of("message", "Unauthorized"));
-            if (payload.containsKey("status") && payload.get("status") != null) {
-                String newStatus = payload.get("status").toString();
-                order.setStatus(newStatus);
-                if ("Completed".equalsIgnoreCase(newStatus) && order.getCompletedAt() == null) {
-                    order.setCompletedAt(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
-                }
+            String status = Objects.toString(payload.get("status"), order.getStatus());
+            if (!OPEN_ORDER_STATUSES.contains(order.getStatus()) || !OPEN_ORDER_STATUSES.contains(status)
+                    || payload.keySet().stream().anyMatch(Set.of("paymentMethod", "totalAmount", "taxApplied", "discountApplied")::contains)) {
+                return ResponseEntity.status(409).body(Map.of("message", "Use settlement, void, or refund to change the bill."));
             }
-            if (payload.containsKey("paymentMethod") && payload.get("paymentMethod") != null) {
-                order.setPaymentMethod(payload.get("paymentMethod").toString());
-            }
-            if (payload.containsKey("totalAmount") && payload.get("totalAmount") != null) {
-                try { order.setTotalAmount(new java.math.BigDecimal(payload.get("totalAmount").toString())); } catch (Exception e) {}
-            }
-            if (payload.containsKey("taxApplied") && payload.get("taxApplied") != null) {
-                try { order.setTaxApplied(new java.math.BigDecimal(payload.get("taxApplied").toString())); } catch (Exception e) {}
-            }
-            if (payload.containsKey("discountApplied") && payload.get("discountApplied") != null) {
-                try { order.setDiscountApplied(new java.math.BigDecimal(payload.get("discountApplied").toString())); } catch (Exception e) {}
-            }
-            CustomerOrder saved = orderRepo.save(order);
-            syncInventoryForOrderLifecycle(saved, "Order status updated to " + saved.getStatus());
-            return ResponseEntity.ok(saved);
+            order.setStatus(status);
+            return ResponseEntity.ok(orderRepo.save(order));
         }).orElse(ResponseEntity.notFound().build());
     }
 
     @PostMapping("/orders/{id}/refund")
     @org.springframework.transaction.annotation.Transactional
-    public ResponseEntity<?> refundOrder(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> payload) {
+    public ResponseEntity<?> refundOrder(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
+        return adjustInvoice(id, payload, "Refunded");
+    }
+
+    @PostMapping("/orders/{id}/void")
+    @org.springframework.transaction.annotation.Transactional
+    public ResponseEntity<?> voidOrder(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
+        return adjustInvoice(id, payload, "Voided");
+    }
+
+    private ResponseEntity<?> adjustInvoice(Long id, Map<String, Object> payload, String targetStatus) {
         Company company = getUserCompany();
         if (company == null) return ResponseEntity.status(403).body(Map.of("message", "Company not found"));
-        return orderRepo.findById(id).map(order -> {
-            if (!order.getCompany().getId().equals(company.getId())) {
-                return ResponseEntity.status(403).body(Map.of("message", "Unauthorized"));
+        String actor = SecurityContextHolder.getContext().getAuthentication().getName();
+        String role = userRepo.findByEmail(actor).map(User::getRole).map(Role::getName).orElse("");
+        if (!Set.of("company admin", "owner", "manager", "restaurant manager").contains(role.toLowerCase(Locale.ROOT))) {
+            return ResponseEntity.status(403).body(Map.of("message", "Only a company administrator, owner, or manager can adjust invoices."));
+        }
+        String reason = Objects.toString(payload.get("reason"), "").trim();
+        if (reason.isEmpty() || reason.length() > 500) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Enter a reason of 1 to 500 characters."));
+        }
+
+        companyRepo.lockForPosWrite(company.getId());
+        CustomerOrder order = orderRepo.findById(id).orElse(null);
+        Long branchId = getBranchId();
+        if (order == null || !company.getId().equals(order.getCompany().getId())
+                || (branchId != null && (order.getBranch() == null || !branchId.equals(order.getBranch().getId())))) {
+            return ResponseEntity.notFound().build();
+        }
+        String before = order.getStatus();
+        if (targetStatus.equalsIgnoreCase(before)) return ResponseEntity.ok(posOrderResponse(order));
+        boolean refund = "Refunded".equals(targetStatus);
+        boolean paid = "Completed".equalsIgnoreCase(before) || "Paid".equalsIgnoreCase(before);
+        if (refund ? !paid : !OPEN_ORDER_STATUSES.contains(before)) {
+            return ResponseEntity.status(409).body(Map.of("message", "Only a settled bill can be refunded and only an open bill can be voided."));
+        }
+        if (refund && (!"POS".equalsIgnoreCase(order.getOrderSource())
+                || !isManualPaymentLabel(order.getPaymentMethod())
+                || paymentRepo.existsByOrderAndStatusNot(order, PaymentTransaction.RECORDED_MANUALLY))) {
+            return ResponseEntity.status(409).body(Map.of("message", "This payment must be refunded through its original payment channel."));
+        }
+
+        order.setStatus(targetStatus);
+        orderPlacementService.saveOrder(order);
+        if (refund) recordManualRefund(order);
+        syncInventoryForOrderLifecycle(order, reason);
+
+        InvAuditLog audit = new InvAuditLog();
+        audit.setCompany(company);
+        audit.setBranch(order.getBranch());
+        audit.setModule("BILLING");
+        audit.setAction(refund ? "MANUAL_REFUND_RECORDED" : "INVOICE_VOIDED");
+        audit.setEntityType("CustomerOrder");
+        audit.setEntityId(order.getId());
+        audit.setActor(actor);
+        audit.setActorRole(role);
+        audit.setSummary(reason);
+        audit.setBeforeState(before);
+        audit.setAfterState(targetStatus + (refund ? " ₹" + order.getTotalAmount() : ""));
+        invoiceAuditRepo.save(audit);
+        return ResponseEntity.ok(posOrderResponse(order));
+    }
+
+    private boolean isManualPaymentLabel(String method) {
+        return method != null && (Set.of("Cash", "UPI", "Card").contains(method) || method.startsWith("Split ("));
+    }
+
+    private void recordManualRefund(CustomerOrder order) {
+        List<PaymentTransaction> payments = paymentRepo.findByOrderAndStatus(order, PaymentTransaction.RECORDED_MANUALLY);
+        if (payments.isEmpty()) {
+            saveManualRefund(order, "MANUAL", order.getTotalAmount());
+        } else {
+            for (PaymentTransaction payment : payments) {
+                saveManualRefund(order, payment.getGateway(), payment.getAmount());
             }
-            if ("Refunded".equalsIgnoreCase(order.getStatus())) {
-                return ResponseEntity.ok(order);
-            }
-            String reason = payload != null && payload.get("reason") != null
-                    ? payload.get("reason").toString().trim()
-                    : "POS Order Refund";
-            order.setStatus("Refunded");
-            if (order.getNotes() == null || order.getNotes().isBlank()) {
-                order.setNotes("Refunded: " + reason);
-            }
-            CustomerOrder saved = orderRepo.save(order);
-            syncInventoryForOrderLifecycle(saved, reason);
-            return ResponseEntity.ok(saved);
-        }).orElse(ResponseEntity.notFound().build());
+        }
+    }
+
+    private void saveManualRefund(CustomerOrder order, String method, BigDecimal amount) {
+        PaymentTransaction refund = new PaymentTransaction();
+        refund.setOrder(order);
+        refund.setGateway(method);
+        refund.setAmount(amount.negate());
+        refund.setStatus(PaymentTransaction.MANUAL_REFUND_RECORDED);
+        paymentRepo.save(refund);
     }
 
     private void syncInventoryForOrderLifecycle(CustomerOrder order, String reason) {
@@ -811,21 +735,21 @@ public class PosController {
                 case "Delivered":
                     order.setDeliveryStatus("Delivered");
                     order.setKitchenStatus("Completed");
-                    order.setStatus("Completed");
+
                     if (order.getDeliveredAt() == null) {
                         order.setDeliveredAt(java.time.LocalDateTime.now());
                     }
                     break;
                 case "Cancelled":
                     order.setDeliveryStatus("Cancelled");
-                    order.setStatus("Cancelled");
+
                     break;
                 default:
                     return ResponseEntity.badRequest().body(java.util.Map.of("message", "Invalid delivery status: " + newStatus));
             }
 
             CustomerOrder saved = orderRepo.save(order);
-            syncInventoryForOrderLifecycle(saved, "Delivery status updated to " + saved.getStatus());
+
             return ResponseEntity.ok(saved);
         }).orElse(ResponseEntity.notFound().build());
     }
@@ -902,23 +826,15 @@ public class PosController {
         List<CustomerOrder> activeOrders = orderRepo.findByCompanyAndStatusIn(
             company, List.of("Parked", "Active", "Pending", "Running", "Preparing", "Kitchen", "Served", "Ordered")
         );
-        for (CustomerOrder ao : activeOrders) {
-            if (ao.getRestaurantTable() != null) {
-                RestaurantTable tbl = ao.getRestaurantTable();
-                if (!"Occupied".equalsIgnoreCase(tbl.getStatus())) {
-                    tbl.setStatus("Occupied");
-                    tableRepo.save(tbl);
-                }
-            }
-        }
         return ResponseEntity.ok(activeOrders);
     }
 
     @DeleteMapping("/orders/active-tables/{tableId}")
-    @PostMapping("/orders/active-tables/{tableId}/clear")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> clearActiveTableSession(@PathVariable Long tableId) {
         Company company = getUserCompany();
         if (company == null) return ResponseEntity.status(403).body(java.util.Map.of("message", "Unauthorized"));
+        companyRepo.lockForPosWrite(company.getId());
         try {
             // Guard: refuse releasing table if it has active unsettled orders
             RestaurantTable table = tableRepo.findByIdAndCompany(tableId, company).orElse(null);
@@ -945,6 +861,12 @@ public class PosController {
         } catch (Exception e) {
             return ResponseEntity.status(500).body(java.util.Map.of("message", "Failed to clear table: " + e.getMessage()));
         }
+    }
+
+    @PostMapping("/orders/active-tables/{tableId}/clear")
+    @org.springframework.transaction.annotation.Transactional
+    public ResponseEntity<?> clearActiveTableSessionFromPost(@PathVariable Long tableId) {
+        return clearActiveTableSession(tableId);
     }
 
     @PostMapping("/categories")

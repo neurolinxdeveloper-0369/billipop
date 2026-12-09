@@ -83,9 +83,8 @@ public class UrbanPiperService {
             }
             order.setOrderNumber(aggOrderNum);
             order.setExternalOrderId(extOrderId);
-            order.setStatus("Completed");
+            order.setStatus("Pending");
             order.setKitchenStatus("Pending");
-            order.setPaymentMethod(channel + " (Prepaid)");
 
             String customerName = customerData.getOrDefault("name", "Online Customer (" + channel + ")").toString();
             String customerPhone = customerData.getOrDefault("phone", "Masked").toString();

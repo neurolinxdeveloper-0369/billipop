@@ -20,6 +20,7 @@ const resolveApiUrl = (url: string, baseUrl: string = apiRoot) => {
 
 export const apiFetch = async (url: string, options: RequestInit = {}) => {
   const primaryUrl = resolveApiUrl(url, apiRoot);
+  const canFailOver = ['GET', 'HEAD'].includes((options.method || 'GET').toUpperCase());
 
   let token = localStorage.getItem('token');
   
@@ -37,6 +38,7 @@ export const apiFetch = async (url: string, options: RequestInit = {}) => {
   try {
     res = await fetch(primaryUrl, { ...options, headers });
   } catch (netErr) {
+    if (!canFailOver) throw netErr;
     // If primary host failed with network error, attempt fallback host
     const fallbackRoot = primaryUrl.includes('rollintechno.in') ? FALLBACK_API_URL : PRIMARY_API_URL;
     const fallbackUrl = resolveApiUrl(url, fallbackRoot);
@@ -48,7 +50,7 @@ export const apiFetch = async (url: string, options: RequestInit = {}) => {
   }
 
   // If server responded with Gateway 502/503/504 error, attempt failover host
-  if (res.status === 502 || res.status === 503 || res.status === 504) {
+  if (canFailOver && [502, 503, 504].includes(res.status)) {
     const fallbackRoot = primaryUrl.includes('rollintechno.in') ? FALLBACK_API_URL : PRIMARY_API_URL;
     const fallbackUrl = resolveApiUrl(url, fallbackRoot);
     try {
@@ -73,7 +75,7 @@ export const apiFetch = async (url: string, options: RequestInit = {}) => {
     }
   }
 
-  if ((res.status === 401 || (res.status === 403 && !isAppLevelForbidden)) && token && !isPublicEndpoint) {
+  if ((res.status === 401 || (canFailOver && res.status === 403 && !isAppLevelForbidden)) && token && !isPublicEndpoint) {
     const refreshToken = localStorage.getItem('refreshToken');
     if (refreshToken) {
       const refreshRes = await fetch(resolveApiUrl('/api/auth/refresh'), {

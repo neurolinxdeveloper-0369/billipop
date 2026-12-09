@@ -47,14 +47,14 @@ class OrderPlacementServiceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"Completed", "Parked"})
-    void dineInCheckoutKeepsTableOccupiedRegardlessOfPaymentStatus(String status) {
+    void dineInCheckoutReleasesTableOnlyWhenSettled(String status) {
         CustomerOrder order = order("Dine-In", status, table);
         when(orderRepository.save(order)).thenReturn(order);
 
         CustomerOrder saved = service.saveOrder(order);
 
         assertSame(order, saved);
-        assertEquals("Occupied", table.getStatus());
+        assertEquals("Completed".equals(status) ? "Free" : "Occupied", table.getStatus());
         assertEquals(status, saved.getStatus());
         InOrder writes = inOrder(orderRepository, tableRepository);
         writes.verify(orderRepository).save(order);
@@ -65,7 +65,7 @@ class OrderPlacementServiceTest {
     @ValueSource(strings = {"Reserved", "Occupied"})
     void acceptsReservedOrAlreadyOccupiedTable(String initialStatus) {
         table.setStatus(initialStatus);
-        CustomerOrder order = order("Dine-In", "Completed", table);
+        CustomerOrder order = order("Dine-In", "Parked", table);
         when(orderRepository.save(order)).thenReturn(order);
 
         assertSame(order, service.saveOrder(order));

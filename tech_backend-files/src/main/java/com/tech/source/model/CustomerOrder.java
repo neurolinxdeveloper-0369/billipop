@@ -9,6 +9,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 
 @Entity
+@org.hibernate.annotations.DynamicUpdate
 @Table(name = "customer_orders")
 @JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
 public class CustomerOrder {
@@ -32,6 +33,17 @@ public class CustomerOrder {
     private String orderSource = "POS"; // POS, QR
     private BigDecimal discountApplied = BigDecimal.ZERO;
     private BigDecimal taxApplied = BigDecimal.ZERO;
+    private BigDecimal cgstApplied;
+    private BigDecimal sgstApplied;
+    private String posRequestHash;
+
+    public BigDecimal getCgstApplied() { return cgstApplied; }
+    public void setCgstApplied(BigDecimal value) { cgstApplied = value; }
+    public BigDecimal getSgstApplied() { return sgstApplied; }
+    public void setSgstApplied(BigDecimal value) { sgstApplied = value; }
+    @JsonIgnore
+    public String getPosRequestHash() { return posRequestHash; }
+    public void setPosRequestHash(String value) { posRequestHash = value; }
 
     // Delivery & Aggregator Specific Fields
     @Column(length = 100)
@@ -109,7 +121,7 @@ public class CustomerOrder {
     @JsonIgnore
     private Company company;
     
-    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL)
+    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<OrderItem> items;
 
     public CustomerOrder() {}

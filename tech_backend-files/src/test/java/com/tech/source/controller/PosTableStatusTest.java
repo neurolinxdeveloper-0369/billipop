@@ -2,9 +2,14 @@ package com.tech.source.controller;
 
 import com.tech.source.model.Company;
 import com.tech.source.model.CustomerOrder;
+import com.tech.source.model.Dish;
 import com.tech.source.model.RestaurantTable;
 import com.tech.source.model.User;
 import com.tech.source.repository.CustomerOrderRepository;
+import com.tech.source.repository.CompanyRepository;
+import com.tech.source.repository.DishRepository;
+import com.tech.source.repository.PaymentTransactionRepository;
+import com.tech.source.repository.RestaurantSettingsRepository;
 import com.tech.source.repository.RestaurantTableRepository;
 import com.tech.source.repository.UserRepository;
 import com.tech.source.service.OrderPlacementService;
@@ -25,6 +30,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.util.HashMap;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -38,6 +44,10 @@ class PosTableStatusTest {
     @Mock private UserRepository userRepo;
     @Mock private RestaurantTableRepository tableRepo;
     @Mock private CustomerOrderRepository orderRepo;
+    @Mock private CompanyRepository companyRepo;
+    @Mock private DishRepository dishRepo;
+    @Mock private PaymentTransactionRepository paymentRepo;
+    @Mock private RestaurantSettingsRepository settingsRepo;
     @Mock private OrderPlacementService orderPlacementService;
     @Mock private UrbanPiperService urbanPiperService;
     @Mock private HttpServletRequest request;
@@ -71,6 +81,7 @@ class PosTableStatusTest {
     @ParameterizedTest
     @ValueSource(strings = {"Completed", "Parked"})
     void dineInCheckoutPassesSelectedTableToTransactionalPlacement(String status) {
+        stubDish();
         when(tableRepo.findByIdAndCompany(10L, company)).thenReturn(Optional.of(table));
         when(orderPlacementService.saveOrder(any(CustomerOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -106,6 +117,7 @@ class PosTableStatusTest {
 
     @Test
     void failedOrderDoesNotOccupyTableInController() {
+        stubDish();
         when(tableRepo.findByIdAndCompany(10L, company)).thenReturn(Optional.of(table));
         when(orderPlacementService.saveOrder(any(CustomerOrder.class))).thenThrow(new IllegalStateException("Order save failed"));
 
@@ -114,6 +126,20 @@ class PosTableStatusTest {
         assertEquals(500, response.getStatusCode().value());
         assertEquals("Free", table.getStatus());
         verify(tableRepo, never()).save(any());
+    }
+
+    @Test
+    void providerNameCannotConfirmPaymentAndCashierCannotRefund() {
+        stubDish();
+        when(tableRepo.findByIdAndCompany(10L, company)).thenReturn(Optional.of(table));
+        Map<String, Object> payload = dineInPayload(10L, "Completed");
+        payload.put("paymentMethod", "Razorpay");
+
+        assertEquals(400, controller.createOrder(payload).getStatusCode().value());
+        assertEquals(403, controller.refundOrder(1L, Map.of("reason", "Return")).getStatusCode().value());
+        assertEquals(405, controller.invoiceDeletionDisabled().getStatusCode().value());
+        assertEquals("Free", table.getStatus());
+        verifyNoInteractions(orderPlacementService, paymentRepo);
     }
 
     @Test
@@ -166,9 +192,20 @@ class PosTableStatusTest {
         Map<String, Object> payload = new HashMap<>();
         payload.put("orderType", "Dine-In");
         payload.put("status", status);
+        payload.put("orderNumber", "ORD-TEST-1");
         payload.put("tableId", tableId);
         payload.put("totalAmount", "100.00");
         payload.put("paymentMethod", "Cash");
+        payload.put("items", List.of(Map.of("dishId", 7L, "quantity", 1)));
         return payload;
+    }
+
+    private void stubDish() {
+        Dish dish = new Dish();
+        dish.setId(7L);
+        dish.setName("Soup");
+        dish.setCompany(company);
+        dish.setPrice(new BigDecimal("10.00"));
+        when(dishRepo.findById(7L)).thenReturn(Optional.of(dish));
     }
 }

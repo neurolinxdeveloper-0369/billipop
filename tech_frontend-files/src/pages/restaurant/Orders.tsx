@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import * as Icons from 'lucide-react';
-import { apiFetch } from '../../api';
+import { apiFetch, makeIdempotencyKey } from '../../api';
+import { roundMoney, savePosOrder, type SavedPosOrder } from '../../utils/posOrder';
 import { usePrinter } from '../../context/PrinterContext';
 import {
   isTodayIST,
@@ -200,7 +201,6 @@ export default function RestaurantOrders() {
   const [isSeedingMenu, setIsSeedingMenu] = useState(false);
   const [orderToast, setOrderToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [resumedOrderId, setResumedOrderId] = useState<string | null>(null);
-  const [resumedOrderCreatedAt, setResumedOrderCreatedAt] = useState<string | null>(null);
 
   // Dedicated Settle & Complete Payment Modal State
   const [showSettleModal, setShowSettleModal] = useState(false);
@@ -630,7 +630,6 @@ export default function RestaurantOrders() {
     if (selectedTableId === targetId || selectedTableName === targetName) {
       setCart([]);
       setResumedOrderId(null);
-      setResumedOrderCreatedAt(null);
     }
 
     if (targetId) {
@@ -693,11 +692,9 @@ export default function RestaurantOrders() {
     if (existing && existing.items && existing.items.length > 0) {
       setCart(existing.items);
       setResumedOrderId(existing.orderId);
-      setResumedOrderCreatedAt(existing.createdAt);
     } else {
       setCart([]);
       setResumedOrderId(null);
-      setResumedOrderCreatedAt(null);
     }
   };
 
@@ -765,7 +762,7 @@ export default function RestaurantOrders() {
                 price: it.price || 0
               })) : [],
               totalAmount: o.totalAmount || 0,
-              paymentMethod: o.paymentMethod || 'UPI',
+              paymentMethod: o.paymentMethod || 'Unpaid',
               status: o.status || 'Completed',
               notes: o.notes,
               orderSource: o.orderSource,
@@ -1021,7 +1018,7 @@ export default function RestaurantOrders() {
     });
   };
 
-  const generateCustomerReceipt = async (orderNumber: string, _total?: number, _tax?: number) => {
+  const generateCustomerReceipt = async (orderNumber: string, confirmed?: SavedPosOrder) => {
     const ESC = 0x1b; const GS = 0x1d; const encoder = new TextEncoder();
     // Initialize printer, set center alignment immediately
     let payload = new Uint8Array([ESC, 0x40, ESC, 0x61, 0x01]);
@@ -1063,44 +1060,28 @@ export default function RestaurantOrders() {
     payload = new Uint8Array([...payload, ESC, 0x21, 0x08, ...encoder.encode(formatLine("ITEM", "AMOUNT(Rs.)")), ESC, 0x21, 0x00]);
     payload = new Uint8Array([...payload, ...encoder.encode("--------------------------------\n")]);
 
-    // Food items: left-aligned, prices right-aligned
-    cart.forEach(item => {
-      const lineTotal = (item.dish.price * item.quantity).toFixed(2);
-      const left = `${item.quantity}x ${item.dish.name}`;
-      const right = `${lineTotal}`;
-      payload = new Uint8Array([...payload, ...encoder.encode(formatLine(left, right))]);
-      if (item.quantity > 1) {
-        payload = new Uint8Array([...payload, ...encoder.encode(`   (${item.quantity} @ ${item.dish.price.toFixed(2)} each)\n`)]);
-      }
+    const receiptItems = confirmed?.items.map(item => ({
+      name: item.dishName, quantity: item.quantity, price: item.price,
+    })) ?? cart.map(item => ({ name: item.dish.name, quantity: item.quantity, price: item.dish.price }));
+    receiptItems.forEach(item => {
+      payload = new Uint8Array([...payload, ...encoder.encode(formatLine(
+        item.quantity + 'x ' + item.name, (item.price * item.quantity).toFixed(2),
+      ))]);
     });
-    
-    const cgstRate = (settings?.cgstRate !== undefined && settings?.cgstRate !== null)
-      ? Number(settings.cgstRate)
-      : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-    const sgstRate = (settings?.sgstRate !== undefined && settings?.sgstRate !== null)
-      ? Number(settings.sgstRate)
-      : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-
-    const appliedDiscountRate = (settings?.defaultDiscount !== undefined && settings?.defaultDiscount !== null)
-      ? Number(settings.defaultDiscount)
-      : (settings?.discountPercent !== undefined && settings?.discountPercent !== null ? Number(settings.discountPercent) : 0.0);
-
-    const subtotalRaw = cart.reduce((s, it) => s + (it.dish.price * it.quantity), 0);
-    const discAmt = subtotalRaw * (appliedDiscountRate / 100);
-    const subAfterDisc = subtotalRaw - discAmt;
-    const cgstAmt = subAfterDisc * (cgstRate / 100);
-    const sgstAmt = subAfterDisc * (sgstRate / 100);
-    const finalBillTax = cgstAmt + sgstAmt;
-    const finalBillTotal = subAfterDisc + finalBillTax;
+    const discAmt = confirmed?.discountApplied ?? discountAmount;
+    const cgstAmt = confirmed?.cgstApplied ?? cgstAmount;
+    const sgstAmt = confirmed?.sgstApplied ?? sgstAmount;
+    const subAfterDisc = roundMoney(confirmed ? confirmed.totalAmount - confirmed.taxApplied : subtotalAfterDiscount);
+    const finalBillTotal = confirmed?.totalAmount ?? total;
 
     // Subtotal, CGST, SGST consistently aligned
     payload = new Uint8Array([...payload, ...encoder.encode("--------------------------------\n")]);
     payload = new Uint8Array([...payload, ...encoder.encode(formatLine("Subtotal:", `${currency}${subAfterDisc.toFixed(2)}`))]);
     if (discAmt > 0) {
-      payload = new Uint8Array([...payload, ...encoder.encode(formatLine(`Discount (${appliedDiscountRate}%):`, `-${currency}${discAmt.toFixed(2)}`))]);
+      payload = new Uint8Array([...payload, ...encoder.encode(formatLine(`Discount:`, `-${currency}${discAmt.toFixed(2)}`))]);
     }
-    payload = new Uint8Array([...payload, ...encoder.encode(formatLine(`CGST (${cgstRate}%):`, `${currency}${cgstAmt.toFixed(2)}`))]);
-    payload = new Uint8Array([...payload, ...encoder.encode(formatLine(`SGST (${sgstRate}%):`, `${currency}${sgstAmt.toFixed(2)}`))]);
+    payload = new Uint8Array([...payload, ...encoder.encode(formatLine(`CGST:`, `${currency}${cgstAmt.toFixed(2)}`))]);
+    payload = new Uint8Array([...payload, ...encoder.encode(formatLine(`SGST:`, `${currency}${sgstAmt.toFixed(2)}`))]);
     payload = new Uint8Array([...payload, ...encoder.encode("--------------------------------\n")]);
     
     // Grand Total: centered as a prominent section
@@ -1115,7 +1096,7 @@ export default function RestaurantOrders() {
     ]);
     payload = new Uint8Array([...payload, ...encoder.encode("--------------------------------\n")]);
     
-    if (orderType === 'Dine-In') {
+    if (!confirmed && orderType === 'Dine-In') {
       if (settings?.upiQrImageBase64) {
         payload = new Uint8Array([...payload, ...encoder.encode("\nSCAN TO PAY (UPI)\n")]);
         const rasterData = await rasterizeImage(settings.upiQrImageBase64);
@@ -1132,12 +1113,12 @@ export default function RestaurantOrders() {
     return payload;
   };
 
-  const subtotal = cart.reduce((sum, item) => sum + (item.dish.price * item.quantity), 0);
+  const subtotal = roundMoney(cart.reduce((sum, item) => sum + roundMoney(item.dish.price) * item.quantity, 0));
   const discountRate = (settings?.defaultDiscount !== undefined && settings?.defaultDiscount !== null)
     ? Number(settings.defaultDiscount)
     : (settings?.discountPercent !== undefined && settings?.discountPercent !== null ? Number(settings.discountPercent) : 0.0);
-  const discountAmount = subtotal * (discountRate / 100);
-  const subtotalAfterDiscount = subtotal - discountAmount;
+  const discountAmount = roundMoney(subtotal * (discountRate / 100));
+  const subtotalAfterDiscount = roundMoney(subtotal - discountAmount);
   const cgstRate = (settings?.cgstRate !== undefined && settings?.cgstRate !== null)
     ? Number(settings.cgstRate)
     : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
@@ -1145,14 +1126,14 @@ export default function RestaurantOrders() {
     ? Number(settings.sgstRate)
     : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
   const taxRate = Number((cgstRate + sgstRate).toFixed(2));
-  const cgstAmount = subtotalAfterDiscount * (cgstRate / 100);
-  const sgstAmount = subtotalAfterDiscount * (sgstRate / 100);
-  const tax = cgstAmount + sgstAmount;
-  const total = subtotalAfterDiscount + tax;
+  const cgstAmount = roundMoney(subtotalAfterDiscount * (cgstRate / 100));
+  const sgstAmount = roundMoney(subtotalAfterDiscount * (sgstRate / 100));
+  const tax = roundMoney(cgstAmount + sgstAmount);
+  const total = roundMoney(subtotalAfterDiscount + tax);
   const currencySymbol = settings?.currencySymbol || '₹';
 
   // Dedicated Customer Bill Printing Workflow
-  const handlePrintBill = async () => {
+  const printOrderBill = async (confirmed?: SavedPosOrder) => {
     if (cart.length === 0) return;
 
     const currentTableId = selectedTableId;
@@ -1167,6 +1148,7 @@ export default function RestaurantOrders() {
       orderNum = `BILL-${Date.now().toString().slice(-4)}`;
     }
 
+    orderNum = confirmed?.orderNumber ?? ('UNPAID - ' + orderNum);
     const printStoreName = settings?.storeName || company?.companyName || "SPICE NATION";
     const printAddress = settings?.address || company?.address || "";
     const printPhone = settings?.phone || company?.phone || "";
@@ -1182,18 +1164,18 @@ export default function RestaurantOrders() {
       dateTime: formatISTReceiptDateTime(new Date()),
       tableName: tableLabel,
       currency: "Rs. ",
-      subtotal: subtotalAfterDiscount,
-      discount: discountAmount,
+      subtotal: confirmed ? roundMoney(confirmed.totalAmount - confirmed.taxApplied) : subtotalAfterDiscount,
+      discount: confirmed?.discountApplied ?? discountAmount,
       discountRate: discountRate,
-      cgst: cgstAmount,
+      cgst: confirmed?.cgstApplied ?? cgstAmount,
       cgstRate: cgstRate,
-      sgst: sgstAmount,
+      sgst: confirmed?.sgstApplied ?? sgstAmount,
       sgstRate: sgstRate,
-      tax: tax,
+      tax: confirmed?.taxApplied ?? tax,
       taxRate: taxRate,
-      total: total,
+      total: confirmed?.totalAmount ?? total,
       footer: printFooter,
-      items: cart.map(c => ({
+      items: confirmed?.items.map(item => ({ name: item.dishName, quantity: item.quantity, unitPrice: item.price, price: item.price, lineTotal: roundMoney(item.price * item.quantity) })) ?? cart.map(c => ({
         name: c.dish.name,
         quantity: c.quantity,
         unitPrice: c.dish.price,
@@ -1207,7 +1189,7 @@ export default function RestaurantOrders() {
       if (bridge?.printBill || bridge?.printCustomerBill) {
         await printBill(billPayload);
       } else {
-        const escPosBytes = await generateCustomerReceipt(orderNum, total, tax);
+        const escPosBytes = await generateCustomerReceipt(orderNum, confirmed);
         await sendEscPos(escPosBytes);
       }
       setOrderToast({
@@ -1225,9 +1207,11 @@ export default function RestaurantOrders() {
     }
   };
 
+  const handlePrintBill = () => printOrderBill();
+
   const openSettleModal = () => {
     if (cart.length === 0) return;
-    setSettlePaymentMode('UPI');
+    setSettlePaymentMode(paymentMethod);
     setSplitCash('');
     setSplitUpi('');
     setSplitCard('');
@@ -1237,278 +1221,138 @@ export default function RestaurantOrders() {
     setShowSettleModal(true);
   };
 
-  const handleParkOrder = async () => {
-    if (cart.length === 0) return;
+  const orderWriteInFlight = useRef(false);
+  const pendingOrderNumbers = useRef<Record<string, string>>({});
+  const [savingOrder, setSavingOrder] = useState(false);
 
-    if (orderType === 'Dine-In' && !selectedTableId) {
-      setOrderToast({ message: 'Please select a dining table before parking the order.', type: 'error' });
-      setTimeout(() => setOrderToast(null), 3000);
+  const saveCart = async (status: SavedPosOrder['status'], tenders?: { method: string; amount: string }[]) => {
+    if (orderWriteInFlight.current || cart.length === 0) return;
+    const tableId = orderType === 'Dine-In' ? selectedTableId : null;
+    if (orderType === 'Dine-In' && !tableId) {
+      setOrderToast({ message: 'Select a table before saving this bill.', type: 'error' });
       return;
     }
 
-    const currentTableId = selectedTableId;
-    const currentTableName = selectedTableName || (currentTableId ? ('Table ' + currentTableId) : '');
-    const existingOrder = currentTableId ? (
-      activeTableOrders[currentTableId] ||
-      Object.values(activeTableOrders).find(o => o.tableId === currentTableId || o.tableName === currentTableName)
-    ) : null;
-
-    const orderNum = existingOrder?.orderId || resumedOrderId || `ORD-${Date.now().toString().slice(-6)}`;
-    const orderCreatedAt = existingOrder?.createdAt || resumedOrderCreatedAt || new Date().toISOString();
-
-    // 1. Update or create activeTableOrders entry
-    if (orderType === 'Dine-In' && currentTableId) {
-      const updatedTableOrders: Record<number, ActiveTableOrder> = {
-        ...activeTableOrders,
-        [currentTableId]: {
-          orderId: orderNum,
-          tableId: currentTableId,
-          tableName: currentTableName,
-          orderType: 'Dine-In',
-          items: [...cart],
-          createdAt: orderCreatedAt,
-          status: 'Occupied'
-        }
-      };
-      setActiveTableOrders(updatedTableOrders);
-      localStorage.setItem('pos_active_table_orders', JSON.stringify(updatedTableOrders));
-
-      // Keep table OCCUPIED
-      await handleTableStatusChange(currentTableId, 'Occupied');
-    }
-
-    // 2. Sync with backend API as Parked (with orderNumber so backend updates existing order)
+    const tableName = selectedTableName || (tableId ? 'Table ' + tableId : '');
+    const existingOrder = tableId ? activeTableOrders[tableId] : null;
+    const scope = JSON.stringify([localStorage.getItem('activeBranchId'), orderType, tableId]);
+    const orderNumber = pendingOrderNumbers.current[scope]
+      ?? existingOrder?.orderId ?? resumedOrderId ?? makeIdempotencyKey('ORD');
+    pendingOrderNumbers.current[scope] = orderNumber;
+    orderWriteInFlight.current = true;
+    setSavingOrder(true);
     try {
-      apiFetch('https://api.rollintechno.in/api/pos/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          orderNumber: orderNum,
+      const saved = await savePosOrder({
+        orderNumber,
+        orderType,
+        tableId,
+        status,
+        kitchenStatus: status === 'Completed' ? 'Completed' : 'Pending',
+        expectedTotal: status === 'Completed' ? total.toFixed(2) : undefined,
+        paymentMethod: status === 'Completed' ? settlePaymentMode : undefined,
+        tenders,
+        items: cart.map(item => ({ dishId: item.dish.id, quantity: item.quantity })),
+        ...(orderType === 'Delivery' ? {
+          customerName: deliveryCustomerName.trim(),
+          customerPhone: deliveryCustomerPhone.trim(),
+          deliveryAddress: deliveryAddress.trim(),
+          deliveryArea: deliveryArea.trim(),
+          deliveryCity: deliveryCity.trim(),
+          deliveryPostalCode: deliveryPostalCode.trim(),
+          deliveryInstructions: deliveryInstructions.trim(),
+          deliveryStaffId: deliveryStaffId || undefined,
+        } : {}),
+      });
+
+      delete pendingOrderNumbers.current[scope];
+      if (tableId && saved.tableStatus) {
+        setActiveTableOrders(prev => {
+          const updated = { ...prev };
+          if (saved.status === 'Parked') {
+            updated[tableId] = {
+              orderId: saved.orderNumber, tableId, tableName, orderType: 'Dine-In',
+              items: [...cart], createdAt: saved.createdAt, status: 'Occupied',
+            };
+          } else {
+            delete updated[tableId];
+          }
+          localStorage.setItem('pos_active_table_orders', JSON.stringify(updated));
+          return updated;
+        });
+        setTables(prev => {
+          const updated = prev.map(table => table.id === tableId ? { ...table, status: saved.tableStatus! } : table);
+          localStorage.setItem('floor_tables_' + activeFloor, JSON.stringify(updated));
+          return updated;
+        });
+        window.dispatchEvent(new CustomEvent('billipop_table_status_changed', { detail: { tableId, status: saved.tableStatus } }));
+      }
+      if (saved.status === 'Completed') {
+        const record: PlacedOrder = {
+          id: saved.id,
+          orderNumber: saved.orderNumber,
           orderType,
-          tableId: orderType === 'Dine-In' ? currentTableId : null,
-          totalAmount: total,
-          taxApplied: tax,
-          discountApplied: discountAmount,
-          status: 'Parked',
-          kitchenStatus: 'Pending',
-          items: cart.map(c => ({ dishId: c.dish.id, quantity: c.quantity }))
-        })
-      }).catch(() => {});
-    } catch (e) {}
+          tableName: tableId ? tableName : undefined,
+          items: saved.items.map(item => ({ name: item.dishName, quantity: item.quantity, price: item.price })),
+          totalAmount: saved.totalAmount,
+          paymentMethod: saved.paymentMethod || '',
+          status: saved.status,
+          customerName: orderType === 'Delivery' ? deliveryCustomerName.trim() : undefined,
+          customerPhone: orderType === 'Delivery' ? deliveryCustomerPhone.trim() : undefined,
+          deliveryAddress: orderType === 'Delivery' ? deliveryAddress.trim() : undefined,
+          createdAt: saved.createdAt,
+          isoDate: saved.completedAt || saved.createdAt,
+        };
+        setRecentOrders(prev => {
+          const updated = [record, ...prev.filter(item => item.orderNumber !== record.orderNumber)].slice(0, 5);
+          localStorage.setItem('pos_recent_orders', JSON.stringify(updated));
+          return updated;
+        });
+        window.dispatchEvent(new CustomEvent('billipop_order_placed', { detail: record }));
+        window.dispatchEvent(new CustomEvent('neurolinx_order_placed', { detail: record }));
+        window.dispatchEvent(new Event('storage'));
+      }
 
-    // 3. Clear cart & table selection to return to Orders view (Parked orders are NOT placed in Recent Orders)
-    setCart([]);
-    setSelectedTableId(null);
-    setSelectedTableName('');
-    setResumedOrderId(null);
-    setResumedOrderCreatedAt(null);
-    setShowCheckout(false);
-    setShowSettleModal(false);
-
-    setOrderToast({
-      message: `Table order #${orderNum} saved with ${cart.length} items for ${currentTableName || 'table'}! Table remains occupied.`,
-      type: 'success'
-    });
-    setTimeout(() => setOrderToast(null), 3500);
+      if (saved.status === 'Parked' && !tableId) {
+        setResumedOrderId(saved.orderNumber);
+        setShowCheckout(false);
+        setShowSettleModal(false);
+        setOrderToast({ message: 'Order #' + saved.orderNumber + ' parked. The cart is available to settle.', type: 'success' });
+        return;
+      }
+      setCart([]);
+      setSelectedTableId(null);
+      setSelectedTableName('');
+      setResumedOrderId(null);
+      setShowCheckout(false);
+      setShowSettleModal(false);
+      setOrderToast({
+        message: 'Order #' + saved.orderNumber + (saved.status === 'Completed' ? ' settled.' : ' parked.'),
+        type: 'success',
+      });
+      if (saved.status === 'Completed' && autoPrintReceiptOnSettle) await printOrderBill(saved);
+    } catch (error) {
+      setOrderToast({ message: error instanceof Error ? error.message : 'Could not confirm the bill save. Retry this bill.', type: 'error' });
+    } finally {
+      orderWriteInFlight.current = false;
+      setSavingOrder(false);
+      setTimeout(() => setOrderToast(null), 4000);
+    }
   };
 
-  const handleSettleAndComplete = async () => {
-    if (cart.length === 0) return;
+  const handleParkOrder = () => saveCart('Parked');
 
-    const currentTableId = selectedTableId;
-    const currentTableName = selectedTableName || (currentTableId ? ('Table ' + currentTableId) : '');
-    const existingOrder = currentTableId ? (
-      activeTableOrders[currentTableId] ||
-      Object.values(activeTableOrders).find(o => o.tableId === currentTableId || o.tableName === currentTableName)
-    ) : null;
-    const orderNum = existingOrder?.orderId || resumedOrderId || `ORD-${Date.now().toString().slice(-6)}`;
-
-    // Validate and format payment method
-    let finalPaymentMethod = settlePaymentMode as string;
-    if (settlePaymentMode === 'Split') {
-      const c = parseFloat(splitCash) || 0;
-      const u = parseFloat(splitUpi) || 0;
-      const cd = parseFloat(splitCard) || 0;
-      const sum = Number((c + u + cd).toFixed(2));
-
-      if (Math.abs(sum - total) > 0.05) {
-        setOrderToast({
-          message: `Split total (₹${sum.toFixed(2)}) must equal Total Bill (₹${total.toFixed(2)}).`,
-          type: 'error'
-        });
-        setTimeout(() => setOrderToast(null), 3500);
-        return;
-      }
-
-      const parts: string[] = [];
-      if (c > 0) parts.push(`Cash: ₹${c.toFixed(2)}`);
-      if (u > 0) parts.push(`UPI: ₹${u.toFixed(2)}`);
-      if (cd > 0) parts.push(`Card: ₹${cd.toFixed(2)}`);
-      finalPaymentMethod = `Split (${parts.join(', ')})`;
+  const handleSettleAndComplete = () => {
+    if (settlePaymentMode !== 'Split') return saveCart('Completed');
+    const tenders = [
+      { method: 'Cash', amount: splitCash },
+      { method: 'UPI', amount: splitUpi },
+      { method: 'Card', amount: splitCard },
+    ].filter(tender => Number(tender.amount) > 0);
+    if (tenders.length < 2 || roundMoney(tenders.reduce((sum, tender) => sum + Number(tender.amount), 0)) !== total) {
+      setOrderToast({ message: 'Enter at least two tenders whose amounts add up to the bill total.', type: 'error' });
+      return;
     }
-
-    const completedTime = new Date().toISOString();
-    const orderCreatedAt = existingOrder?.createdAt || resumedOrderCreatedAt || completedTime;
-
-    // 1. Transactional backend payment & order settlement
-    try {
-      const res = await apiFetch('/api/pos/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          orderNumber: orderNum,
-          orderType,
-          tableId: orderType === 'Dine-In' ? currentTableId : null,
-          totalAmount: total,
-          taxApplied: tax,
-          discountApplied: discountAmount,
-          paymentMethod: finalPaymentMethod,
-          status: 'Completed',
-          kitchenStatus: 'Completed',
-          items: cart.map(c => ({ dishId: c.dish.id, quantity: c.quantity }))
-        })
-      });
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        setOrderToast({
-          message: `Payment settlement failed: ${errorData.message || errorData.error || 'Server error'}. Table remains occupied.`,
-          type: 'error'
-        });
-        setTimeout(() => setOrderToast(null), 4000);
-        return;
-      }
-    } catch (e: any) {
-      console.warn("Settlement API warning:", e);
-      // In offline / network interruption mode, allow proceeding
-    }
-
-    // 2. Release table: mark as 'Free' in local state, storage, and API
-    if (orderType === 'Dine-In' && currentTableId) {
-      setActiveTableOrders(prev => {
-        const copy = { ...prev };
-        delete copy[currentTableId];
-        delete copy[Number(currentTableId)];
-        delete copy[String(currentTableId) as any];
-        Object.keys(copy).forEach(k => {
-          const entry = copy[Number(k)];
-          if (entry && (entry.tableId === currentTableId || entry.tableName === currentTableName)) {
-            delete copy[Number(k)];
-          }
-        });
-        localStorage.setItem('pos_active_table_orders', JSON.stringify(copy));
-        return copy;
-      });
-
-      setTables(prev => {
-        const updated = prev.map(t => (t.id === currentTableId || t.tableName === currentTableName) ? { ...t, status: 'Free' } : t);
-        localStorage.setItem(`floor_tables_${activeFloor}`, JSON.stringify(updated));
-        return updated;
-      });
-
-      apiFetch(`/api/pos/tables/${currentTableId}/status`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'Free' })
-      }).catch(() => {});
-
-      apiFetch(`/api/pos/orders/active-tables/${currentTableId}`, {
-        method: 'DELETE'
-      }).catch(() => {});
-
-      window.dispatchEvent(new CustomEvent('billipop_table_status_changed', { detail: { tableId: currentTableId, status: 'Free' } }));
-    }
-
-    // 3. Save order in pos_recent_orders with status 'Completed'
-    const completedOrderRecord: PlacedOrder = {
-      id: existingOrder?.orderId || Date.now(),
-      orderNumber: orderNum,
-      orderType,
-      tableName: orderType === 'Dine-In' ? currentTableName : undefined,
-      items: cart.map(c => ({ name: c.dish.name, quantity: c.quantity, price: c.dish.price })),
-      totalAmount: total,
-      paymentMethod: finalPaymentMethod,
-      status: 'Completed',
-      customerName: orderType === 'Delivery' ? deliveryCustomerName.trim() : undefined,
-      customerPhone: orderType === 'Delivery' ? deliveryCustomerPhone.trim() : undefined,
-      deliveryAddress: orderType === 'Delivery' ? deliveryAddress.trim() : undefined,
-      deliveryArea: orderType === 'Delivery' ? deliveryArea.trim() : undefined,
-      deliveryCity: orderType === 'Delivery' ? deliveryCity.trim() : undefined,
-      deliveryPostalCode: orderType === 'Delivery' ? deliveryPostalCode.trim() : undefined,
-      deliveryInstructions: orderType === 'Delivery' ? deliveryInstructions.trim() : undefined,
-      deliveryStaffName: orderType === 'Delivery' && deliveryStaffId ? staffList.find(s => String(s.id) === deliveryStaffId)?.name : undefined,
-      deliveryStatus: orderType === 'Delivery' ? 'Delivered' : undefined,
-      createdAt: orderCreatedAt,
-      isoDate: completedTime
-    };
-
-    setRecentOrders(prev => {
-      const filtered = prev.filter(p => p.orderNumber !== orderNum);
-      const updated = [completedOrderRecord, ...filtered].slice(0, 5);
-      localStorage.setItem('pos_recent_orders', JSON.stringify(updated));
-      return updated;
-    });
-
-    // Broadcast event for Dashboard to catch live updates (adds to Today's Revenue!)
-    window.dispatchEvent(new CustomEvent('billipop_order_placed', { detail: completedOrderRecord }));
-    window.dispatchEvent(new CustomEvent('neurolinx_order_placed', { detail: completedOrderRecord }));
-    window.dispatchEvent(new Event('storage'));
-
-    // 3. Print customer receipt if auto-print enabled
-    if (autoPrintReceiptOnSettle) {
-      try {
-        const bridge = (window as any).BilliPoPPrinter;
-        if (bridge?.printBill || bridge?.printCustomerBill) {
-          await printBill({
-            storeName: settings?.storeName || company?.companyName || "SPICE NATION",
-            address: settings?.address || company?.address || "",
-            phone: settings?.phone || company?.phone || "",
-            gstNumber: settings?.gstNumber || company?.gstNumber || "",
-            billNo: orderNum,
-            dateTime: formatISTReceiptDateTime(new Date()),
-            tableName: currentTableName || (orderType === 'Dine-In' ? 'Dine-In' : orderType),
-            currency: "Rs. ",
-            subtotal: subtotalAfterDiscount,
-            discount: discountAmount,
-            discountRate: discountRate,
-            cgst: cgstAmount,
-            cgstRate: cgstRate,
-            sgst: sgstAmount,
-            sgstRate: sgstRate,
-            tax: tax,
-            taxRate: taxRate,
-            total: total,
-            footer: settings?.receiptFooter || "Thank you for dining with us!",
-            items: cart.map(c => ({
-              name: c.dish.name,
-              quantity: c.quantity,
-              unitPrice: c.dish.price,
-              price: c.dish.price,
-              lineTotal: c.dish.price * c.quantity
-            }))
-          });
-        } else {
-          const escPosBytes = await generateCustomerReceipt(orderNum, total, tax);
-          await sendEscPos(escPosBytes);
-        }
-      } catch (err) {
-        console.warn("Print receipt on settlement fallback:", err);
-      }
-    }
-
-    // 4. Reset cart, table selection, and modals
-    setCart([]);
-    setSelectedTableId(null);
-    setSelectedTableName('');
-    setResumedOrderId(null);
-    setResumedOrderCreatedAt(null);
-    setShowSettleModal(false);
-    setShowCheckout(false);
-
-    setOrderToast({
-      message: `Order #${orderNum} settled successfully via ${finalPaymentMethod}! Table ${currentTableName || ''} released.`,
-      type: 'success'
-    });
-    setTimeout(() => setOrderToast(null), 4000);
+    return saveCart('Completed', tenders);
   };
 
   const filteredDishes = dishes
@@ -1931,7 +1775,7 @@ export default function RestaurantOrders() {
 
                 <button
                   type="button"
-                  disabled={cart.length === 0}
+                  disabled={savingOrder || cart.length === 0}
                   onClick={handleParkOrder}
                   style={{
                     flex: 1,
@@ -2018,7 +1862,7 @@ export default function RestaurantOrders() {
         const parsedCard = parseFloat(splitCard) || 0;
         const splitSum = Number((parsedCash + parsedUpi + parsedCard).toFixed(2));
         const remainingBalance = Number((total - splitSum).toFixed(2));
-        const isSplitMatched = Math.abs(remainingBalance) <= 0.05 && splitSum > 0;
+        const isSplitMatched = remainingBalance === 0 && [parsedCash, parsedUpi, parsedCard].filter(amount => amount > 0).length >= 2;
 
         const cashGivenNum = parseFloat(cashTendered) || 0;
         const cashChange = cashGivenNum > total ? Number((cashGivenNum - total).toFixed(2)) : 0;
@@ -2396,7 +2240,7 @@ export default function RestaurantOrders() {
 
                   <button
                     type="button"
-                    disabled={cart.length === 0 || (settlePaymentMode === 'Split' && !isSplitMatched)}
+                    disabled={savingOrder || cart.length === 0 || (settlePaymentMode === 'Split' && !isSplitMatched)}
                     onClick={handleSettleAndComplete}
                     style={{
                       flex: 1.6,
@@ -2416,7 +2260,7 @@ export default function RestaurantOrders() {
                     }}
                   >
                     <Icons.CheckCircle2 size={16} />
-                    <span>Confirm & Complete Settlement</span>
+                    <span>{savingOrder ? 'Saving payment…' : 'Record Payment & Settle'}</span>
                   </button>
                 </div>
 
@@ -3202,7 +3046,6 @@ export default function RestaurantOrders() {
                         if (existing && existing.items) {
                           setCart(existing.items);
                           setResumedOrderId(existing.orderId);
-                          setResumedOrderCreatedAt(existing.createdAt);
                         }
                       }}
                       style={{
@@ -3612,7 +3455,6 @@ export default function RestaurantOrders() {
                       setSelectedTableName('');
                       setCart([]);
                       setResumedOrderId(null);
-                      setResumedOrderCreatedAt(null);
                     }}
                   />
                 ) : (
@@ -3764,7 +3606,7 @@ export default function RestaurantOrders() {
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <button 
                     type="button"
-                    disabled={cart.length === 0}
+                    disabled={savingOrder || cart.length === 0}
                     onClick={handleParkOrder}
                     style={{
                       flex: 1.1,

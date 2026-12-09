@@ -1,16 +1,24 @@
 package com.tech.source;
 
 import com.tech.source.controller.MenuController;
+import com.tech.source.controller.PosController;
 import com.tech.source.model.*;
 import com.tech.source.repository.*;
 import com.tech.source.service.InventoryRecipeProductionService;
+import com.tech.source.service.InventoryLedgerService;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import javax.imageio.ImageIO;
 import java.awt.Color;
@@ -41,9 +49,133 @@ class ErpApiApplicationTests {
 	@Autowired private com.tech.source.service.InventoryControlService inventoryControlService;
 	@Autowired private InvMaterialRepository invMaterialRepository;
 	@Autowired private JdbcTemplate jdbcTemplate;
+	@Autowired private PosController posController;
+	@Autowired private RestaurantTableRepository tableRepository;
+	@Autowired private InvStorageLocationRepository locationRepository;
+	@Autowired private InvRecipeRepository recipeRepository;
+	@Autowired private InventoryLedgerService ledgerService;
+	@Autowired private EntityManager entityManager;
+	@Autowired private RestaurantSettingsRepository restaurantSettingsRepository;
 
 	@Test
 	void contextLoads() {
+	}
+
+	@Test
+	@Transactional
+	void posSettlementRetryKeepsOneInvoiceAndOneStockDeduction() {
+		Company company = companyRepository.save(new Company("POS Retry Kitchen", "Restaurant"));
+		Role role = roleRepository.save(new Role("Company Admin", company));
+		User cashier = new User("pos-retry@verify.test", "secret");
+		cashier.setCompany(company);
+		cashier.setRole(role);
+		userRepository.save(cashier);
+		RestaurantSettings settings = new RestaurantSettings();
+		settings.setCompany(company);
+		settings.setDefaultDiscount(new BigDecimal("10"));
+		restaurantSettingsRepository.save(settings);
+
+		RestaurantTable table = new RestaurantTable();
+		table.setCompany(company);
+		table.setTableName("T1");
+		tableRepository.save(table);
+
+		Dish dish = new Dish();
+		dish.setCompany(company);
+		dish.setName("Soup");
+		dish.setPrice(new BigDecimal("10.01"));
+		dishRepository.save(dish);
+
+		InvStorageLocation location = new InvStorageLocation();
+		location.setCompany(company);
+		location.setName("Kitchen");
+		locationRepository.save(location);
+
+		InvMaterial material = new InvMaterial();
+		material.setCompany(company);
+		material.setName("Soup base");
+		material.setDefaultLocation(location);
+		material.setPurchaseUnit("kg");
+		material.setConsumptionUnit("kg");
+		material = invMaterialRepository.save(material);
+		ledgerService.addStock(company, null, material, location, BigDecimal.TEN, BigDecimal.ONE, "test-batch",
+				null, "OPENING_STOCK", "TEST", null, "test-opening", "", "", cashier.getEmail());
+
+		InvRecipe recipe = new InvRecipe();
+		recipe.setCompany(company);
+		recipe.setDish(dish);
+		InvRecipeItem ingredient = new InvRecipeItem();
+		ingredient.setRecipe(recipe);
+		ingredient.setMaterial(material);
+		ingredient.setQuantity(BigDecimal.ONE);
+		ingredient.setUnit("kg");
+		recipe.getItems().add(ingredient);
+		recipeRepository.saveAndFlush(recipe);
+
+		var previousContext = SecurityContextHolder.getContext();
+		var previousRequest = RequestContextHolder.getRequestAttributes();
+		var context = SecurityContextHolder.createEmptyContext();
+		context.setAuthentication(new UsernamePasswordAuthenticationToken(cashier.getEmail(), null, List.of()));
+		SecurityContextHolder.setContext(context);
+		RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(new MockHttpServletRequest()));
+		try {
+			String number = "ORD-PHASE2-RETRY";
+			Map<String, Object> park = Map.of(
+					"orderNumber", number, "tableId", table.getId(), "status", "Parked",
+					"items", List.of(Map.of("dishId", dish.getId(), "quantity", 1)));
+			assertEquals(200, posController.createOrder(park).getStatusCode().value());
+			assertEquals("Occupied", table.getStatus());
+
+			Map<String, Object> settle = Map.of(
+					"orderNumber", number, "tableId", table.getId(), "status", "Completed",
+					"items", List.of(Map.of("dishId", dish.getId(), "quantity", 2)),
+					"totalAmount", "0.01", "taxApplied", "0", "discountApplied", "99",
+					"expectedTotal", "18.92", "paymentMethod", "Split",
+					"tenders", List.of(Map.of("method", "Cash", "amount", "10.00"),
+							Map.of("method", "UPI", "amount", "8.92")));
+			var first = posController.createOrder(settle);
+			assertEquals(200, first.getStatusCode().value(), String.valueOf(first.getBody()));
+			var retry = posController.createOrder(settle);
+			assertEquals(200, retry.getStatusCode().value());
+			assertEquals(first.getBody(), retry.getBody());
+			assertEquals(409, posController.createOrder(park).getStatusCode().value());
+			assertEquals("Free", table.getStatus());
+
+			entityManager.flush();
+			Long orderId = jdbcTemplate.queryForObject(
+					"SELECT id FROM customer_orders WHERE order_number = ?", Long.class, number);
+			assertEquals(new BigDecimal("18.92"), jdbcTemplate.queryForObject(
+					"SELECT total_amount FROM customer_orders WHERE id = ?", BigDecimal.class, orderId));
+			assertEquals(new BigDecimal("2.00"), jdbcTemplate.queryForObject(
+					"SELECT discount_applied FROM customer_orders WHERE id = ?", BigDecimal.class, orderId));
+			assertEquals(new BigDecimal("0.90"), jdbcTemplate.queryForObject(
+					"SELECT tax_applied FROM customer_orders WHERE id = ?", BigDecimal.class, orderId));
+			assertEquals(2, jdbcTemplate.queryForObject(
+					"SELECT quantity FROM order_items WHERE order_id = ?", Integer.class, orderId));
+			assertEquals(2, jdbcTemplate.queryForObject(
+					"SELECT COUNT(*) FROM payment_transactions WHERE order_id = ? AND status = 'RECORDED_MANUALLY'",
+					Integer.class, orderId));
+			assertEquals(1, jdbcTemplate.queryForObject(
+					"SELECT COUNT(*) FROM inv_stock_movements WHERE reference_id = ? AND movement_type = 'POS_SALE_DEDUCTION'",
+					Integer.class, orderId));
+			assertEquals(0, new BigDecimal("8").compareTo(material.getCurrentStock()));
+
+			var refund = posController.refundOrder(orderId, Map.of("reason", "Returned before service"));
+			assertEquals(200, refund.getStatusCode().value(), String.valueOf(refund.getBody()));
+			assertEquals(200, posController.refundOrder(orderId, Map.of("reason", "Returned before service")).getStatusCode().value());
+			entityManager.flush();
+			assertEquals("Refunded", jdbcTemplate.queryForObject(
+					"SELECT status FROM customer_orders WHERE id = ?", String.class, orderId));
+			assertEquals(1, jdbcTemplate.queryForObject(
+					"SELECT COUNT(*) FROM inv_audit_logs WHERE entity_id = ? AND action = 'MANUAL_REFUND_RECORDED'",
+					Integer.class, orderId));
+			assertEquals(2, jdbcTemplate.queryForObject(
+					"SELECT COUNT(*) FROM payment_transactions WHERE order_id = ? AND status = 'MANUAL_REFUND_RECORDED'",
+					Integer.class, orderId));
+		} finally {
+			SecurityContextHolder.setContext(previousContext);
+			RequestContextHolder.setRequestAttributes(previousRequest);
+		}
 	}
 
 	@Test

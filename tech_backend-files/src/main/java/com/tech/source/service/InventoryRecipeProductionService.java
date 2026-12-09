@@ -1095,16 +1095,12 @@ public class InventoryRecipeProductionService {
                 if (requiredQty.compareTo(BigDecimal.ZERO) <= 0) {
                     continue;
                 }
-                try {
-                    ledgerService.deductStockFefo(
-                            company, branch, mat, loc, requiredQty, "POS_SALE_DEDUCTION",
-                            "ORDER", order.getId(), idemKey,
-                            "POS Order " + order.getOrderNumber() + " (" + oItem.getDish().getName() + " x" + oItem.getQuantity() + ")",
-                            actor);
-                    anyProcessed = true;
-                } catch (Exception ex) {
-                    log.warn("Skipped POS recipe deduction for order={} material={}: {}", order.getOrderNumber(), mat.getName(), ex.getMessage());
-                }
+                ledgerService.deductStockFefo(
+                        company, branch, mat, loc, requiredQty, "POS_SALE_DEDUCTION",
+                        "ORDER", order.getId(), idemKey,
+                        "POS Order " + order.getOrderNumber() + " (" + oItem.getDish().getName() + " x" + oItem.getQuantity() + ")",
+                        actor);
+                anyProcessed = true;
             }
         }
 

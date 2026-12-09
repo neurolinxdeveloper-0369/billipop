@@ -4,6 +4,7 @@ import com.tech.source.model.*;
 import com.tech.source.repository.*;
 import com.tech.source.service.DishImageService;
 import com.tech.source.service.OrderPlacementService;
+import com.tech.source.service.PosOrderAmounts;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
@@ -11,7 +12,6 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.Year;
@@ -28,6 +28,7 @@ public class PublicMenuController {
     @Autowired private RestaurantTableRepository tableRepo;
     @Autowired private CustomerOrderRepository orderRepo;
     @Autowired private OrderPlacementService orderPlacementService;
+    @Autowired private RestaurantSettingsRepository settingsRepo;
     @Autowired(required = false) private DishImageService dishImageService;
 
     private Company findCompanyBySlug(String slug) {
@@ -215,55 +216,10 @@ public class PublicMenuController {
                 }
             }
 
-            // Order Items
-            BigDecimal totalAmount = BigDecimal.ZERO;
-            List<OrderItem> orderItems = new ArrayList<>();
-
-            if (payload.containsKey("items") && payload.get("items") instanceof List) {
-                List<Map<String, Object>> itemsList = (List<Map<String, Object>>) payload.get("items");
-                for (Map<String, Object> it : itemsList) {
-                    if (it.get("dishId") != null) {
-                        try {
-                            Long dishId = Long.parseLong(it.get("dishId").toString());
-                            Dish dish = dishRepo.findById(dishId).orElse(null);
-                            if (dish != null) {
-                                OrderItem item = new OrderItem();
-                                item.setOrder(order);
-                                item.setDish(dish);
-                                item.setDishName(dish.getName());
-                                int qty = it.containsKey("quantity") ? Integer.parseInt(it.get("quantity").toString()) : 1;
-                                item.setQuantity(Math.max(1, qty));
-                                BigDecimal itemPrice = dish.getPrice() != null ? dish.getPrice() : BigDecimal.ZERO;
-                                item.setPrice(itemPrice);
-                                if (it.containsKey("notes") && it.get("notes") != null) {
-                                    item.setNotes(it.get("notes").toString().trim());
-                                }
-                                orderItems.add(item);
-                                totalAmount = totalAmount.add(itemPrice.multiply(BigDecimal.valueOf(qty)));
-                            }
-                        } catch (Exception e) {
-                            e.printStackTrace();
-                        }
-                    }
-                }
-            }
-
-            if (orderItems.isEmpty()) {
-                return ResponseEntity.badRequest().body(Map.of("message", "Cannot place an empty order. Please select at least one item."));
-            }
-
-            order.setItems(orderItems);
-            
-            // Taxes & Totals
-            BigDecimal taxAmount = BigDecimal.ZERO;
-            if (payload.containsKey("taxApplied") && payload.get("taxApplied") != null) {
-                try { taxAmount = new BigDecimal(payload.get("taxApplied").toString()); } catch (Exception ignored) {}
-            } else {
-                // 5% standard restaurant GST (2.5% CGST + 2.5% SGST)
-                taxAmount = totalAmount.multiply(new BigDecimal("0.05")).setScale(2, java.math.RoundingMode.HALF_UP);
-            }
-            order.setTaxApplied(taxAmount);
-            order.setTotalAmount(totalAmount.add(taxAmount));
+            List<OrderItem> items = PosOrderAmounts.buildItems(payload, company, order, dishRepo);
+            order.setItems(items);
+            PosOrderAmounts.calculate(order, items, settingsRepo.findByCompany(company)
+                    .orElseGet(RestaurantSettings::new));
             order.setPaymentMethod("QR Customer Order");
 
             CustomerOrder saved = orderPlacementService.saveOrder(order);
@@ -278,6 +234,8 @@ public class PublicMenuController {
                 "message", "Order placed successfully!"
             ));
 
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
         } catch (Exception e) {
             e.printStackTrace();
             return ResponseEntity.internalServerError().body(Map.of("message", "Failed to place order: " + e.getMessage()));

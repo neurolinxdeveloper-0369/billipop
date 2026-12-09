@@ -28,7 +28,7 @@ public class OrderPlacementService {
         if ("Dine-In".equalsIgnoreCase(savedOrder.getOrderType()) && table != null) {
             String status = savedOrder.getStatus();
             boolean isCompletedOrPaid = "Completed".equalsIgnoreCase(status) || "Paid".equalsIgnoreCase(status);
-            if (isCompletedOrPaid) {
+            if (isCompletedOrPaid || "Voided".equalsIgnoreCase(status) || "Refunded".equalsIgnoreCase(status)) {
                 // Table is released only after successful settlement/payment and no other active orders remain
                 List<CustomerOrder> activeOrders = orderRepository.findByCompanyAndRestaurantTableAndStatusIn(
                     savedOrder.getCompany(), table,

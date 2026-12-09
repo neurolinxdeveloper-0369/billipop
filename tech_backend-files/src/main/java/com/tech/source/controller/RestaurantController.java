@@ -27,7 +27,7 @@ public class RestaurantController {
     @Autowired private RestaurantTableRepository tableRepo;
     @Autowired private UserRepository userRepo;
     @Autowired private CompanyRepository companyRepo;
-    @Autowired private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+
 
     private Company getUserCompany() {
         String email = SecurityContextHolder.getContext().getAuthentication().getName();
@@ -73,19 +73,6 @@ public class RestaurantController {
             fallback.put("pendingKots", 0);
             return ResponseEntity.ok(fallback);
         }
-
-        // Safe on-the-fly purge of unwanted test orders #260001 - #260009
-        try {
-            String subQuery = "SELECT id FROM customer_orders WHERE order_number LIKE '%26000%' OR order_number LIKE '#26000%' " +
-                    "OR order_number IN ('#260001', '#260002', '#260003', '#260004', '#260005', '#260006', '#260007', '#260008', '#260009', '260001', '260002', '260003', '260004', '260005', '260006', '260007', '260008', '260009') " +
-                    "OR CAST(created_at AS TEXT) LIKE '2026-11-23%' OR TO_CHAR(created_at, 'YYYY-MM-DD') = '2026-11-23'";
-            jdbcTemplate.update("DELETE FROM payment_transactions WHERE order_id IN (" + subQuery + ")");
-            jdbcTemplate.update("DELETE FROM order_items WHERE order_id IN (" + subQuery + ")");
-            jdbcTemplate.update("DELETE FROM customer_orders WHERE id IN (" + subQuery + ") " +
-                    "OR order_number LIKE '%26000%' OR order_number LIKE '#26000%' " +
-                    "OR order_number IN ('#260001', '#260002', '#260003', '#260004', '#260005', '#260006', '#260007', '#260008', '#260009', '260001', '260002', '260003', '260004', '260005', '260006', '260007', '260008', '260009') " +
-                    "OR CAST(created_at AS TEXT) LIKE '2026-11-23%' OR TO_CHAR(created_at, 'YYYY-MM-DD') = '2026-11-23'");
-        } catch (Exception ignored) {}
 
         ZoneId istZone = ZoneId.of("Asia/Kolkata");
         LocalDate today = LocalDate.now(istZone);

@@ -10,15 +10,23 @@ import {
   formatISTReceiptDateTime,
   getISTDateString,
   getTodayISTDateString,
-  isUnwantedTestOrder,
-  purgeUnwantedOrdersFromStorage
 } from '../../utils/dateUtils';
+
+const canPrintInvoice = (status?: string) => ['completed', 'paid', 'refunded'].includes((status || '').toLowerCase());
+
+function invoiceTaxLines(order: { cgstApplied?: number; sgstApplied?: number; taxApplied?: number }) {
+  if (order.cgstApplied != null && order.sgstApplied != null) {
+    return [{ label: 'CGST', amount: Number(order.cgstApplied) }, { label: 'SGST', amount: Number(order.sgstApplied) }];
+  }
+  return [{ label: 'Tax', amount: Number(order.taxApplied || 0) }];
+}
 
 export default function RestaurantBilling() {
   const [orders, setOrders] = useState<any[]>([]);
   const [tables, setTables] = useState<any[]>([]);
   const [purchases, setPurchases] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [activeTab, setActiveTab] = useState<'history' | 'reconciliation'>('history');
   const [settings, setSettings] = useState<any>(() => {
     const cached = localStorage.getItem('pos_store_settings');
@@ -127,9 +135,14 @@ export default function RestaurantBilling() {
 
   const fetchData = () => {
     setIsLoading(true);
-    purgeUnwantedOrdersFromStorage();
+    setLoadError(false);
     Promise.all([
-      apiFetch('https://api.rollintechno.in/api/pos/orders/all').then(res => res.ok ? res.json() : []).catch(() => []),
+      apiFetch('/api/pos/orders/all').then(async response => {
+        if (!response.ok) throw new Error('Invoice history unavailable');
+        const orders = await response.json();
+        if (!Array.isArray(orders)) throw new Error('Invalid invoice history');
+        return orders;
+      }),
       Promise.resolve([]),
       apiFetch('https://api.rollintechno.in/api/settings').then(res => res.ok ? res.json() : null).catch(() => null),
       apiFetch('https://api.rollintechno.in/api/pos/tables').then(res => res.ok ? res.json() : []).catch(() => [])
@@ -152,27 +165,8 @@ export default function RestaurantBilling() {
         if (cachedActive) activeTableOrdersMap = JSON.parse(cachedActive);
       } catch (e) {}
 
-      let allOrdersList: any[] = Array.isArray(o)
-        ? o.filter((ord: any) => !isUnwantedTestOrder(ord) && (ord?.status || '').toString().trim().toLowerCase() !== 'parked')
-        : [];
-      try {
-        const cached = localStorage.getItem('pos_recent_orders');
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed)) {
-            const cleaned = parsed.filter((localOrd: any) => !isUnwantedTestOrder(localOrd) && (localOrd?.status || '').toString().trim().toLowerCase() !== 'parked');
-            localStorage.setItem('pos_recent_orders', JSON.stringify(cleaned));
-            cleaned.forEach((localOrd: any) => {
-              if (localOrd && !allOrdersList.some((srv: any) => srv.orderNumber === localOrd.orderNumber || (localOrd.id && srv.id === localOrd.id))) {
-                allOrdersList.unshift(localOrd);
-              }
-            });
-          }
-        }
-      } catch (e) {}
-
-      // Keep only completed/settled/paid historical orders (never include Parked orders in Order History)
-      const validOrders = allOrdersList.filter((order: any) => Boolean(order && (order.orderNumber || order.id) && !isUnwantedTestOrder(order) && (order.status || '').toString().trim().toLowerCase() !== 'parked'));
+      const validOrders = o.filter((order: any) => order?.id && order.orderNumber
+        && String(order.status || '').toLowerCase() !== 'parked');
       validOrders.sort((a: any, b: any) => {
         const dateA = new Date(a.createdAt || a.isoDate || 0).getTime();
         const dateB = new Date(b.createdAt || b.isoDate || 0).getTime();
@@ -202,7 +196,7 @@ export default function RestaurantBilling() {
       }
 
       setIsLoading(false);
-    }).catch(e => { console.error(e); setIsLoading(false); });
+    }).catch(() => { setPreviewOrder(null); setLoadError(true); setIsLoading(false); });
   };
 
   useEffect(() => {
@@ -225,6 +219,7 @@ export default function RestaurantBilling() {
   }, []);
 
   const handlePrint = (order: any) => {
+    if (!canPrintInvoice(order.status)) return;
     const printStoreName = settings?.storeName || 'BilliPoP POS';
     const printAddress = settings?.address || '';
     const printGst = settings?.gstNumber || '';
@@ -236,7 +231,7 @@ export default function RestaurantBilling() {
       order.items.forEach((item: any) => {
         itemsHtml += `
           <tr class="item-row">
-            <td class="item-name">${item.quantity}x ${item.dish?.name || item.name || 'Item'}</td>
+            <td class="item-name">${item.quantity}x ${item.dishName || item.dish?.name || item.name || 'Item'}</td>
             <td class="item-amount">${printCurrency}${(item.price * item.quantity).toFixed(2)}</td>
           </tr>
         `;
@@ -245,12 +240,6 @@ export default function RestaurantBilling() {
 
     const subtotalCalc = ((order.totalAmount || 0) - (order.taxApplied || 0) + (order.discountApplied || 0));
     const discountCalc = order.discountApplied || 0;
-    const totTax = order.taxApplied || 0;
-    const cRate = settings?.cgstRate !== undefined ? Number(settings.cgstRate) : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-    const sRate = settings?.sgstRate !== undefined ? Number(settings.sgstRate) : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-    const sumR = (cRate + sRate) || 5.0;
-    const cgstVal = totTax > 0 ? (totTax * (cRate / sumR)) : 0;
-    const sgstVal = totTax > 0 ? (totTax * (sRate / sumR)) : 0;
 
     const html = `
       <!DOCTYPE html>
@@ -429,7 +418,7 @@ export default function RestaurantBilling() {
               <span>Order #${order.orderNumber}</span>
               <span>${order.orderType}${order.tableName ? ' • ' + order.tableName : ''}</span>
             </div>
-            <div class="date-row">${formatISTReceiptDateTime(order.createdAt || Date.now())}</div>
+            <div class="date-row">${formatISTReceiptDateTime(order.createdAt || Date.now())} • ${order.status}</div>
           </div>
           ${order.orderType === 'Delivery' ? `
             <div class="delivery-info">
@@ -453,8 +442,7 @@ export default function RestaurantBilling() {
           <div class="totals-section">
             <div class="totals-row"><span>Subtotal</span> <span>${printCurrency}${subtotalCalc.toFixed(2)}</span></div>
             ${discountCalc > 0 ? `<div class="totals-row"><span>Discount</span> <span>-${printCurrency}${discountCalc.toFixed(2)}</span></div>` : ''}
-            <div class="totals-row"><span>CGST (${cRate}%)</span> <span>${printCurrency}${cgstVal.toFixed(2)}</span></div>
-            <div class="totals-row"><span>SGST (${sRate}%)</span> <span>${printCurrency}${sgstVal.toFixed(2)}</span></div>
+            ${invoiceTaxLines(order).map(({ label, amount }) => `<div class="totals-row"><span>${label}</span> <span>${printCurrency}${amount.toFixed(2)}</span></div>`).join('')}
           </div>
           <div class="grand-total-section">
             <div class="grand-total-label">TOTAL AMOUNT</div>
@@ -523,65 +511,66 @@ export default function RestaurantBilling() {
   };
 
   // EOD Calculation Logic (For today's transactions only - exclude Parked draft orders)
-  const safeOrders = Array.isArray(orders) ? orders.filter(o => !isUnwantedTestOrder(o) && (o?.status || '').toString().trim().toLowerCase() !== 'parked') : [];
+  const safeOrders = Array.isArray(orders) ? orders.filter(o => (o?.status || '').toString().trim().toLowerCase() !== 'parked') : [];
 
   const handleCopySummary = (ord: any) => {
     const totalTax = ord.taxApplied || 0;
     const discountAmt = ord.discountApplied || 0;
     const subtotal = (ord.totalAmount || 0) - totalTax + discountAmt;
-    const cRate = settings?.cgstRate !== undefined ? Number(settings.cgstRate) : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-    const sRate = settings?.sgstRate !== undefined ? Number(settings.sgstRate) : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-    const sumR = (cRate + sRate) || 5.0;
-    const cgstVal = totalTax > 0 ? (totalTax * (cRate / sumR)) : 0;
-    const sgstVal = totalTax > 0 ? (totalTax * (sRate / sumR)) : 0;
 
     let summary = `Invoice #${ord.orderNumber}\nDate: ${formatISTReceiptDateTime(ord.createdAt)}\nType: ${ord.orderType}${ord.tableName ? ' - ' + ord.tableName : ''}\n\n`;
     if (ord.items) {
       ord.items.forEach((it: any) => {
-        summary += `${it.quantity}x ${it.dish?.name || it.name} - ₹${((it.price || 0) * (it.quantity || 1)).toFixed(2)}\n`;
+        summary += `${it.quantity}x ${it.dishName || it.dish?.name || it.name} - ₹${((it.price || 0) * (it.quantity || 1)).toFixed(2)}\n`;
       });
     }
     summary += `\nSubtotal: ₹${subtotal.toFixed(2)}\n`;
     if (discountAmt > 0) summary += `Discount: -₹${discountAmt.toFixed(2)}\n`;
-    summary += `CGST (${cRate}%): ₹${cgstVal.toFixed(2)}\n`;
-    summary += `SGST (${sRate}%): ₹${sgstVal.toFixed(2)}\n`;
+    for (const { label, amount } of invoiceTaxLines(ord)) summary += `${label}: ₹${amount.toFixed(2)}\n`;
     summary += `Total Amount: ₹${(ord.totalAmount || 0).toFixed(2)}\nPayment: ${ord.paymentMethod || 'N/A'}`;
     navigator.clipboard.writeText(summary);
     setCopyToast(true);
     setTimeout(() => setCopyToast(false), 2000);
   };
 
-  const handleDeleteOrder = async (orderToDelete: any, e?: React.MouseEvent) => {
-    if (e) e.stopPropagation();
-    const orderNum = orderToDelete.orderNumber || orderToDelete.id;
-    if (!window.confirm(`Are you sure you want to delete Order #${orderNum} and its invoice? This will permanently remove it.`)) return;
+  const canAdjustInvoices = ['company admin', 'owner', 'manager', 'restaurant manager'].includes(
+    (localStorage.getItem('role') || '').toLowerCase(),
+  );
+
+  const invoiceAdjustment = (status: string) => {
+    const normalized = (status || '').toLowerCase();
+    if (['completed', 'paid'].includes(normalized)) return 'refund';
+    if (['parked', 'active', 'pending', 'running', 'preparing', 'kitchen', 'served', 'ordered'].includes(normalized)) return 'void';
+    return null;
+  };
+
+  const handleAdjustInvoice = async (order: any, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const action = invoiceAdjustment(order.status);
+    if (!canAdjustInvoices || !action || !order.id) return;
+    const reason = window.prompt(
+      action === 'refund' ? 'Enter the reason for recording a manual refund:' : 'Enter the reason for voiding this bill:',
+    )?.trim();
+    if (!reason) return;
 
     try {
-      const res = await apiFetch(`/api/pos/orders/${orderToDelete.id || orderNum}`, {
-        method: 'DELETE'
+      const response = await apiFetch('/api/pos/orders/' + order.id + '/' + action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
       });
-      if (res.ok) {
-        try {
-          const cached = localStorage.getItem('pos_recent_orders');
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed)) {
-              const updated = parsed.filter((o: any) => o.orderNumber !== orderToDelete.orderNumber && o.id !== orderToDelete.id);
-              localStorage.setItem('pos_recent_orders', JSON.stringify(updated));
-            }
-          }
-        } catch {}
-
-        setOrders(prev => prev.filter(o => o.orderNumber !== orderToDelete.orderNumber && o.id !== orderToDelete.id));
-        if (previewOrder?.orderNumber === orderToDelete.orderNumber || previewOrder?.id === orderToDelete.id) {
-          setPreviewOrder(null);
-        }
-      } else {
-        const err = await res.json().catch(() => ({}));
-        alert(err.message || 'Failed to delete order');
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.status) throw new Error(result?.message || 'The invoice adjustment was not confirmed.');
+      setOrders(current => current.map(invoice => invoice.id === order.id ? { ...invoice, status: result.status } : invoice));
+      setPreviewOrder((current: any) => current?.id === order.id ? { ...current, status: result.status } : current);
+      const cached = JSON.parse(localStorage.getItem('pos_recent_orders') || '[]');
+      if (Array.isArray(cached)) {
+        localStorage.setItem('pos_recent_orders', JSON.stringify(cached.map(invoice =>
+          invoice.orderNumber === order.orderNumber ? { ...invoice, status: result.status } : invoice,
+        )));
       }
-    } catch (err: any) {
-      alert(err?.message || 'Error deleting order');
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'The invoice adjustment was not confirmed.');
     }
   };
 
@@ -678,7 +667,9 @@ export default function RestaurantBilling() {
         </button>
       </div>
 
-      {isLoading ? <div>Loading records...</div> : (
+      {isLoading ? <div>Loading records...</div> : loadError ? (
+        <div role="alert">Could not load confirmed invoices. <button type="button" onClick={fetchData}>Retry</button></div>
+      ) : (
         <>
           {activeTab === 'history' && (
             <div>
@@ -982,7 +973,7 @@ export default function RestaurantBilling() {
                             const st = ord.status || 'Completed';
                             const isDone = st === 'Completed' || st === 'PAID';
                             const isParked = st === 'Parked';
-                            const isCancel = st === 'Cancelled' || st === 'Voided';
+                            const isCancel = st === 'Cancelled' || st === 'Voided' || st === 'Refunded';
                             return (
                               <span style={{
                                 padding: '0.25rem 0.65rem',
@@ -1004,8 +995,8 @@ export default function RestaurantBilling() {
                         <td style={{ padding: '0.75rem 1rem', textAlign: 'center' }} onClick={e => e.stopPropagation()}>
                           <button
                             type="button"
-                            title="Delete Order & Invoice"
-                            onClick={(e) => handleDeleteOrder(ord, e)}
+                            title="Void bill or record manual refund"
+                            onClick={(e) => handleAdjustInvoice(ord, e)} disabled={!canAdjustInvoices || !invoiceAdjustment(ord.status)}
                             style={{
                               backgroundColor: '#fef2f2',
                               border: '1px solid #fecaca',
@@ -1020,7 +1011,7 @@ export default function RestaurantBilling() {
                               fontWeight: 600
                             }}
                           >
-                            <Icons.Trash2 size={13} /> Delete
+                            <Icons.RotateCcw size={13} /> {invoiceAdjustment(ord.status) === 'refund' ? 'Record Refund' : 'Void'}
                           </button>
                         </td>
                       </tr>
@@ -1146,7 +1137,7 @@ export default function RestaurantBilling() {
                       {previewOrder.orderType} {previewOrder.tableName ? `• ${previewOrder.tableName}` : ''}
                     </span>
                     <span style={{ padding: '0.2rem 0.55rem', borderRadius: '4px', fontSize: '0.72rem', fontWeight: 700, backgroundColor: '#dcfce7', color: '#16a34a' }}>
-                      PAID • {previewOrder.paymentMethod}
+                      {previewOrder.status || 'Open'} • {previewOrder.paymentMethod || 'Unpaid'}
                     </span>
                   </div>
                 </div>
@@ -1181,7 +1172,7 @@ export default function RestaurantBilling() {
                     {previewOrder.items && previewOrder.items.map((item: any, idx: number) => (
                       <tr key={idx} style={{ borderBottom: '1px dashed #f1f5f9' }}>
                         <td style={{ padding: '0.4rem 0', fontWeight: 500, color: '#1e293b', textAlign: 'left' }}>
-                          {item.quantity}x {item.dish?.name || item.name || 'Item'}
+                          {item.quantity}x {item.dishName || item.dish?.name || item.name || 'Item'}
                         </td>
                         <td style={{ padding: '0.4rem 0', textAlign: 'right', fontWeight: 600, color: '#0f172a', whiteSpace: 'nowrap' }}>
                           ₹{((item.price || 0) * (item.quantity || 1)).toFixed(2)}
@@ -1196,11 +1187,6 @@ export default function RestaurantBilling() {
                   const prevTax = previewOrder.taxApplied || 0;
                   const prevDisc = previewOrder.discountAmount || previewOrder.discountApplied || 0;
                   const prevSub = (previewOrder.totalAmount || 0) - prevTax + prevDisc;
-                  const cRate = settings?.cgstRate !== undefined ? Number(settings.cgstRate) : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-                  const sRate = settings?.sgstRate !== undefined ? Number(settings.sgstRate) : ((settings?.defaultTaxRate ?? settings?.taxRate ?? 5.0) / 2);
-                  const sumR = (cRate + sRate) || 5.0;
-                  const cgstPart = prevTax > 0 ? (prevTax * (cRate / sumR)) : 0;
-                  const sgstPart = prevTax > 0 ? (prevTax * (sRate / sumR)) : 0;
                   return (
                     <div style={{ borderTop: '1px dashed #cbd5e1', paddingTop: '0.65rem', display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.82rem' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
@@ -1213,14 +1199,13 @@ export default function RestaurantBilling() {
                           <span style={{ fontWeight: 600 }}>-₹{prevDisc.toFixed(2)}</span>
                         </div>
                       )}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
-                        <span>CGST ({cRate}%)</span>
-                        <span style={{ fontWeight: 600 }}>₹{cgstPart.toFixed(2)}</span>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
-                        <span>SGST ({sRate}%)</span>
-                        <span style={{ fontWeight: 600 }}>₹{sgstPart.toFixed(2)}</span>
-                      </div>
+                      {invoiceTaxLines(previewOrder).map(({ label, amount }) => (
+                        <div key={label} style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
+                          <span>{label}</span>
+                          <span style={{ fontWeight: 600 }}>₹{amount.toFixed(2)}</span>
+                        </div>
+                      ))}
+
 
                       {/* Grand Total - Prominent Centered Section */}
                       <div style={{
@@ -1273,7 +1258,7 @@ export default function RestaurantBilling() {
               <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
                 <button
                   type="button"
-                  onClick={() => handleDeleteOrder(previewOrder)}
+                  onClick={() => handleAdjustInvoice(previewOrder)} disabled={!canAdjustInvoices || !invoiceAdjustment(previewOrder.status)}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -1288,7 +1273,7 @@ export default function RestaurantBilling() {
                     cursor: 'pointer'
                   }}
                 >
-                  <Icons.Trash2 size={16} /> Delete Invoice
+                  <Icons.RotateCcw size={16} /> {invoiceAdjustment(previewOrder.status) === 'refund' ? 'Record Refund' : 'Void Bill'}
                 </button>
                 <button
                   type="button"
@@ -1307,7 +1292,7 @@ export default function RestaurantBilling() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => handlePrint(previewOrder)}
+                  onClick={() => handlePrint(previewOrder)} disabled={!canPrintInvoice(previewOrder.status)}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
