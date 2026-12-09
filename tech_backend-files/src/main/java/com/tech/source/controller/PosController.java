@@ -316,7 +316,6 @@ public class PosController {
             order.setStatus(settling ? "Completed" : ("Parked".equalsIgnoreCase(requestedStatus) ? "Parked" : "Pending"));
             order.setRestaurantTable(table);
             if (branch != null) order.setBranch(branch);
-            if (payload.get("kitchenStatus") != null) order.setKitchenStatus(payload.get("kitchenStatus").toString());
             if (payload.get("notes") != null) order.setNotes(payload.get("notes").toString());
             if ("Delivery".equalsIgnoreCase(orderType)) {
                 String custName = payload.get("customerName") != null ? payload.get("customerName").toString().trim() : "";
@@ -396,6 +395,10 @@ public class PosController {
 
             List<PaymentTransaction> tenders = settling ? PosOrderAmounts.manualTenders(order, payload) : List.of();
             if (settling) order.setCompletedAt(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
+            if (order.getItems() != null && !order.getItems().isEmpty()
+                    && !kitchenItems(order.getItems()).equals(kitchenItems(items))) {
+                order.reviseKitchenTicket();
+            }
             if (order.getItems() == null) {
                 order.setItems(items);
             } else {
@@ -479,18 +482,48 @@ public class PosController {
         return invoiceDeletionDisabled();
     }
 
+    private List<List<Object>> kitchenItems(List<OrderItem> items) {
+        return items.stream().map(item -> List.<Object>of(
+                item.getDish() == null ? Objects.toString(item.getDishName(), "") : item.getDish().getId(),
+                item.getQuantity(), Objects.toString(item.getNotes(), ""))).toList();
+    }
+
     @PutMapping("/orders/{id}/kitchen-status")
     @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> updateKitchenStatus(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
         Company company = getUserCompany();
         if (company == null) return ResponseEntity.status(403).body(Map.of("message", "Company not found"));
+        Long branchId = getBranchId();
+        User user = userRepo.findByEmail(SecurityContextHolder.getContext().getAuthentication().getName()).orElse(null);
+        Long assignedBranch = user == null || user.getBranch() == null ? null : user.getBranch().getId();
         companyRepo.lockForPosWrite(company.getId());
         return orderRepo.findById(id).map(order -> {
             if (!order.getCompany().getId().equals(company.getId())) return ResponseEntity.status(403).body(Map.of("message", "Unauthorized"));
+            Long orderBranch = order.getBranch() == null ? null : order.getBranch().getId();
+            if ((assignedBranch != null && !assignedBranch.equals(orderBranch))
+                    || (branchId != null && !branchId.equals(orderBranch))) {
+                return ResponseEntity.status(403).body(Map.of("message", "This ticket belongs to another branch."));
+            }
+            if (Set.of("VOIDED", "REFUNDED", "PARKED").contains(Objects.toString(order.getStatus(), "").toUpperCase(Locale.ROOT))
+                    || "Cancelled".equalsIgnoreCase(order.getStatus())) {
+                return ResponseEntity.status(409).body(Map.of("message", "This ticket is no longer active."));
+            }
+            String expected = Objects.toString(payload.get("expectedRevision"), "");
+            if (payload.containsKey("expectedRevision") && !Long.toString(order.getKitchenRevision()).equals(expected)) {
+                if (Long.toString(order.getKitchenRevision() - 1).equals(expected)
+                        && Objects.equals(order.getKitchenStatus(), payload.get("kitchenStatus")) && !payload.containsKey("notes")) {
+                    return ResponseEntity.ok(order);
+                }
+                return ResponseEntity.status(409).body(Map.of("message", "This ticket changed. Refresh before updating it."));
+            }
             if (payload.containsKey("kitchenStatus") && payload.get("kitchenStatus") != null) {
                 String kStatus = payload.get("kitchenStatus").toString();
+                if (!Set.of("Pending", "Preparing", "Ready", "Completed").contains(kStatus)) {
+                    return ResponseEntity.badRequest().body(Map.of("message", "Invalid kitchen status."));
+                }
+                boolean changed = !kStatus.equals(order.getKitchenStatus());
                 order.setKitchenStatus(kStatus);
-                urbanPiperService.notifyKitchenStatusChange(order, kStatus);
+                if (changed) urbanPiperService.notifyKitchenStatusChange(order, kStatus);
                 if ("Delivery".equalsIgnoreCase(order.getOrderType())) {
                     if ("Preparing".equalsIgnoreCase(kStatus) && ("Order Placed".equalsIgnoreCase(order.getDeliveryStatus()) || order.getDeliveryStatus() == null)) {
                         order.setDeliveryStatus("Preparing");

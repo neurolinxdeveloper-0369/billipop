@@ -780,6 +780,7 @@ class InventoryUpgradeTest {
         existingGrn.setGrnNumber("GRN-900");
         existingGrn.setVendor(sandeep);
         existingGrn.setLocation(kitchenStore);
+        existingGrn.setBranch(mainBranch);
         when(grnRepo.findByCompanyAndIdempotencyKey(company, "grn-idem-1")).thenReturn(Optional.of(existingGrn));
         Map<String, Object> replayGrn = procurementService.receiveGoods(company, mainBranch, Map.of(
                 "purchaseOrderId", 105L, "vendorId", 5L, "locationId", 100L,

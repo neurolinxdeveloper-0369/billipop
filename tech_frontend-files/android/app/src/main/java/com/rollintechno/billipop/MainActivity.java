@@ -185,8 +185,13 @@ public class MainActivity extends BridgeActivity {
         public boolean printRawEscPos(final String base64Payload) {
             try {
                 byte[] data = Base64.decode(base64Payload, Base64.DEFAULT);
-                IminPrinterManager.getInstance().printRawEscPos(data, null);
-                return true;
+                CountDownLatch latch = new CountDownLatch(1);
+                java.util.concurrent.atomic.AtomicBoolean accepted = new java.util.concurrent.atomic.AtomicBoolean(false);
+                IminPrinterManager.getInstance().printRawEscPos(data, (success, status, message) -> {
+                    accepted.set(success);
+                    latch.countDown();
+                });
+                return latch.await(4000, TimeUnit.MILLISECONDS) && accepted.get();
             } catch (Exception e) {
                 e.printStackTrace();
                 return false;

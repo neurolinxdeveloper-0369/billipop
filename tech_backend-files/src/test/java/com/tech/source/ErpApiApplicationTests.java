@@ -5,7 +5,6 @@ import com.tech.source.controller.PosController;
 import com.tech.source.model.*;
 import com.tech.source.repository.*;
 import com.tech.source.service.InventoryRecipeProductionService;
-import com.tech.source.service.InventoryLedgerService;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -53,9 +52,10 @@ class ErpApiApplicationTests {
 	@Autowired private RestaurantTableRepository tableRepository;
 	@Autowired private InvStorageLocationRepository locationRepository;
 	@Autowired private InvRecipeRepository recipeRepository;
-	@Autowired private InventoryLedgerService ledgerService;
 	@Autowired private EntityManager entityManager;
 	@Autowired private RestaurantSettingsRepository restaurantSettingsRepository;
+	@Autowired private InvPurchaseOrderRepository purchaseOrderRepository;
+	@Autowired private com.tech.source.service.InventoryProcurementService procurementService;
 
 	@Autowired private com.tech.source.controller.RegisterCloseController registerController;
 
@@ -140,7 +140,7 @@ class ErpApiApplicationTests {
 
 	@Test
 	@Transactional
-	void posSettlementRetryKeepsOneInvoiceAndOneStockDeduction() {
+	void partialReceiptSaleWasteAndRefundKeepOneMovementPerAction() {
 		Company company = companyRepository.save(new Company("POS Retry Kitchen", "Restaurant"));
 		Role role = roleRepository.save(new Role("Company Admin", company));
 		User cashier = new User("pos-retry@verify.test", "secret");
@@ -173,10 +173,35 @@ class ErpApiApplicationTests {
 		material.setName("Soup base");
 		material.setDefaultLocation(location);
 		material.setPurchaseUnit("kg");
-		material.setConsumptionUnit("kg");
+		material.setConsumptionUnit("g");
+		material.setConversionFactor(new BigDecimal("1000"));
 		material = invMaterialRepository.save(material);
-		ledgerService.addStock(company, null, material, location, BigDecimal.TEN, BigDecimal.ONE, "test-batch",
-				null, "OPENING_STOCK", "TEST", null, "test-opening", "", "", cashier.getEmail());
+		InvVendor vendor = procurementService.saveVendor(company, null, Map.of("name", "Fixture supplier"));
+		InvPurchaseOrder purchase = new InvPurchaseOrder();
+		purchase.setCompany(company);
+		purchase.setVendor(vendor);
+		purchase.setPoNumber("PO-PHASE4");
+		purchase.setStatus("APPROVED");
+		InvPurchaseOrderItem line = new InvPurchaseOrderItem();
+		line.setPurchaseOrder(purchase);
+		line.setMaterial(material);
+		line.setOrderedQty(new BigDecimal("2"));
+		line.setUnitPrice(new BigDecimal("100"));
+		line.setLineTotal(new BigDecimal("200"));
+		purchase.getItems().add(line);
+		purchase = purchaseOrderRepository.saveAndFlush(purchase);
+
+		Map<String, Object> receipt = Map.of("vendorId", vendor.getId(), "locationId", location.getId(),
+				"purchaseOrderId", purchase.getId(), "idempotencyKey", "fixture-partial-grn",
+				"items", List.of(Map.of("materialId", material.getId(), "receivedQty", "1.25",
+						"acceptedQty", "1", "rejectedQty", "0.25", "unitCost", "100", "batchNumber", "fixture-batch")));
+		var received = procurementService.receiveGoods(company, null, receipt, cashier.getEmail());
+		var receiptRetry = procurementService.receiveGoods(company, null, receipt, cashier.getEmail());
+		assertEquals(received.get("id"), receiptRetry.get("id"));
+		assertEquals(true, receiptRetry.get("idempotentReplay"));
+		assertEquals("PARTIALLY_RECEIVED", purchase.getStatus());
+		assertEquals(0, BigDecimal.ONE.compareTo(purchase.getItems().get(0).getReceivedQty()));
+		assertEquals(0, new BigDecimal("1000").compareTo(material.getCurrentStock()));
 
 		InvRecipe recipe = new InvRecipe();
 		recipe.setCompany(company);
@@ -184,8 +209,8 @@ class ErpApiApplicationTests {
 		InvRecipeItem ingredient = new InvRecipeItem();
 		ingredient.setRecipe(recipe);
 		ingredient.setMaterial(material);
-		ingredient.setQuantity(BigDecimal.ONE);
-		ingredient.setUnit("kg");
+		ingredient.setQuantity(new BigDecimal("100"));
+		ingredient.setUnit("g");
 		recipe.getItems().add(ingredient);
 		recipeRepository.saveAndFlush(recipe);
 
@@ -221,6 +246,8 @@ class ErpApiApplicationTests {
 			entityManager.flush();
 			Long orderId = jdbcTemplate.queryForObject(
 					"SELECT id FROM customer_orders WHERE order_number = ?", Long.class, number);
+			assertEquals("Pending", jdbcTemplate.queryForObject(
+					"SELECT kitchen_status FROM customer_orders WHERE id = ?", String.class, orderId));
 			assertEquals(new BigDecimal("18.92"), jdbcTemplate.queryForObject(
 					"SELECT total_amount FROM customer_orders WHERE id = ?", BigDecimal.class, orderId));
 			assertEquals(new BigDecimal("2.00"), jdbcTemplate.queryForObject(
@@ -235,7 +262,26 @@ class ErpApiApplicationTests {
 			assertEquals(1, jdbcTemplate.queryForObject(
 					"SELECT COUNT(*) FROM inv_stock_movements WHERE reference_id = ? AND movement_type = 'POS_SALE_DEDUCTION'",
 					Integer.class, orderId));
-			assertEquals(0, new BigDecimal("8").compareTo(material.getCurrentStock()));
+			assertEquals(0, new BigDecimal("800").compareTo(material.getCurrentStock()));
+			assertMovement(company, material, "GOODS_RECEIPT", "1000");
+			assertMovement(company, material, "POS_SALE_DEDUCTION", "-200");
+
+			assertEquals(409, posController.updateKitchenStatus(orderId,
+					Map.of("kitchenStatus", "Preparing", "expectedRevision", 0)).getStatusCode().value());
+			var acknowledged = posController.updateKitchenStatus(orderId, Map.of("kitchenStatus", "Preparing", "expectedRevision", 1));
+			assertEquals(200, acknowledged.getStatusCode().value(), String.valueOf(acknowledged.getBody()));
+			assertEquals(200, posController.updateKitchenStatus(orderId,
+					Map.of("kitchenStatus", "Preparing", "expectedRevision", 1)).getStatusCode().value());
+			assertEquals(409, posController.updateKitchenStatus(orderId,
+					Map.of("kitchenStatus", "Ready", "expectedRevision", 1)).getStatusCode().value());
+			assertEquals(2, ((CustomerOrder) acknowledged.getBody()).getKitchenRevision());
+
+			Map<String, Object> waste = Map.of("materialId", material.getId(), "locationId", location.getId(),
+					"quantity", "50", "reason", "SPOILAGE", "idempotencyKey", "fixture-waste");
+			var recordedWaste = inventoryControlService.recordWaste(company, null, waste, cashier.getEmail());
+			assertEquals(recordedWaste, inventoryControlService.recordWaste(company, null, waste, cashier.getEmail()));
+			assertEquals(0, new BigDecimal("750").compareTo(material.getCurrentStock()));
+			assertMovement(company, material, "WASTE", "-50");
 
 			var refund = posController.refundOrder(orderId, Map.of("reason", "Returned before service"));
 			assertEquals(200, refund.getStatusCode().value(), String.valueOf(refund.getBody()));
@@ -243,6 +289,8 @@ class ErpApiApplicationTests {
 			entityManager.flush();
 			assertEquals("Refunded", jdbcTemplate.queryForObject(
 					"SELECT status FROM customer_orders WHERE id = ?", String.class, orderId));
+			assertMovement(company, material, "POS_ORDER_REVERSAL", "200");
+			assertEquals(0, new BigDecimal("950").compareTo(material.getCurrentStock()));
 			assertEquals(1, jdbcTemplate.queryForObject(
 					"SELECT COUNT(*) FROM inv_audit_logs WHERE entity_id = ? AND action = 'MANUAL_REFUND_RECORDED'",
 					Integer.class, orderId));
@@ -253,6 +301,15 @@ class ErpApiApplicationTests {
 			SecurityContextHolder.setContext(previousContext);
 			RequestContextHolder.setRequestAttributes(previousRequest);
 		}
+	}
+
+	private void assertMovement(Company company, InvMaterial material, String type, String expectedQuantity) {
+		entityManager.flush();
+		List<BigDecimal> quantities = jdbcTemplate.queryForList(
+				"SELECT quantity_delta FROM inv_stock_movements WHERE company_id = ? AND material_id = ? AND movement_type = ?",
+				BigDecimal.class, company.getId(), material.getId(), type);
+		assertEquals(1, quantities.size(), type);
+		assertEquals(0, new BigDecimal(expectedQuantity).compareTo(quantities.get(0)), type);
 	}
 
 	@Test

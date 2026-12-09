@@ -1,3 +1,4 @@
+import { requirePrinterAcceptance } from '../../utils/printTransport';
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import * as Icons from 'lucide-react';
@@ -1184,20 +1185,20 @@ export default function RestaurantOrders() {
     try {
       const bridge = (window as any).BilliPoPPrinter;
       if (bridge?.printBill || bridge?.printCustomerBill) {
-        await printBill(billPayload);
+        requirePrinterAcceptance(await printBill(billPayload));
       } else {
         const escPosBytes = await generateCustomerReceipt(orderNum, confirmed);
         await sendEscPos(escPosBytes);
       }
       setOrderToast({
-        message: `Customer bill printed for ${tableLabel}!`,
+        message: `${confirmed ? "Payment saved. " : ""}Receipt sent to the printer.`,
         type: 'success'
       });
       setTimeout(() => setOrderToast(null), 3000);
     } catch (err) {
       console.warn("Bill printing error:", err);
       setOrderToast({
-        message: `Could not print bill: ${err}`,
+        message: `${confirmed ? "Payment saved. " : ""}Print issue: ${err instanceof Error ? err.message : String(err)}`,
         type: 'error'
       });
       setTimeout(() => setOrderToast(null), 3500);
@@ -1244,7 +1245,6 @@ export default function RestaurantOrders() {
         orderType,
         tableId,
         status,
-        kitchenStatus: status === 'Completed' ? 'Completed' : 'Pending',
         expectedTotal: status === 'Completed' ? total.toFixed(2) : undefined,
         paymentMethod: status === 'Completed' ? settlePaymentMode : undefined,
         tenders,
@@ -1326,7 +1326,11 @@ export default function RestaurantOrders() {
         message: 'Order #' + saved.orderNumber + (saved.status === 'Completed' ? ' settled.' : ' parked.'),
         type: 'success',
       });
-      if (saved.status === 'Completed' && autoPrintReceiptOnSettle) await printOrderBill(saved);
+      if (saved.status === 'Completed' && autoPrintReceiptOnSettle) {
+        void printOrderBill(saved).catch(() => {
+          setOrderToast({ message: 'Payment saved. Receipt could not be prepared for printing.', type: 'error' });
+        });
+      }
     } catch (error) {
       setOrderToast({ message: error instanceof Error ? error.message : 'Could not confirm the bill save. Retry this bill.', type: 'error' });
     } finally {

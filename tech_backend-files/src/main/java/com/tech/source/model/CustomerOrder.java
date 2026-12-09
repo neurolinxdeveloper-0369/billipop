@@ -27,6 +27,7 @@ public class CustomerOrder {
 
     @Column(length = 50)
     private String kitchenStatus = "Pending"; // Pending, Preparing, Ready, Completed
+    private Long kitchenRevision;
     @Column(length = 500)
     private String notes;
     @Column(length = 30)
@@ -185,7 +186,17 @@ public class CustomerOrder {
     public void setCompany(Company company) { this.company = company; }
     
     public String getKitchenStatus() { return kitchenStatus; }
-    public void setKitchenStatus(String kitchenStatus) { this.kitchenStatus = kitchenStatus; }
+    public long getKitchenRevision() { return kitchenRevision == null ? 0 : kitchenRevision; }
+    public void reviseKitchenTicket() {
+        kitchenRevision = getKitchenRevision() + 1;
+        kitchenStatus = "Pending";
+    }
+    public void setKitchenStatus(String kitchenStatus) {
+        if (!java.util.Objects.equals(this.kitchenStatus, kitchenStatus)) {
+            kitchenRevision = getKitchenRevision() + 1;
+            this.kitchenStatus = kitchenStatus;
+        }
+    }
 
     public String getNotes() { return notes; }
     public void setNotes(String notes) { this.notes = notes; }

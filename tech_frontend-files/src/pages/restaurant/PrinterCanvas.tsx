@@ -1,3 +1,4 @@
+import { requirePrinterAcceptance, WIFI_PRINT_UNAVAILABLE } from '../../utils/printTransport';
 import { useState, useEffect } from 'react';
 import * as Icons from 'lucide-react';
 import { usePrinter } from '../../context/PrinterContext';
@@ -12,7 +13,7 @@ export default function PrinterCanvas() {
     getHardwareStatus
   } = usePrinter();
 
-  const [hwStatus, setHwStatus] = useState<string>("Ready (USB)");
+  const [hwStatus, setHwStatus] = useState<string>("Checking print service");
   const [isPrinting, setIsPrinting] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -36,8 +37,8 @@ export default function PrinterCanvas() {
     setIsPrinting('receipt');
     try {
       if ((window as any).BilliPoPPrinter?.printTestReceipt) {
-        await printTestReceipt();
-        showToast('Receipt printed successfully!');
+        requirePrinterAcceptance(await printTestReceipt());
+        showToast('Receipt sent to the printer.');
         return;
       }
       const ESC = 0x1b; const encoder = new TextEncoder();
@@ -55,7 +56,7 @@ export default function PrinterCanvas() {
         0x1d, 0x56, 0x41, 0x00
       ]);
       await sendEscPos(payload);
-      showToast('Receipt printed successfully!');
+      showToast('Receipt sent to the printer.');
     } catch (err: any) {
       showToast(`Print Error: ${err.message || 'Check printer'}`);
     } finally {
@@ -67,7 +68,7 @@ export default function PrinterCanvas() {
     setIsPrinting('kot');
     try {
       if ((window as any).BilliPoPPrinter?.printKot) {
-        await printKotData({
+        const result = await printKotData({
           orderId: "KOT-101",
           tableNumber: "12",
           orderType: "Dine-In",
@@ -78,7 +79,8 @@ export default function PrinterCanvas() {
           ],
           notes: "Medium Spicy"
         });
-        showToast('KOT printed successfully!');
+        requirePrinterAcceptance(result);
+        showToast('KOT accepted by the print service.');
         return;
       }
 
@@ -101,7 +103,7 @@ export default function PrinterCanvas() {
         GS, 0x56, 0x41, 0x00 // Cut
       ]);
       await sendEscPos(payload);
-      showToast('KOT printed successfully!');
+      showToast('KOT sent to the printer.');
     } catch (err: any) {
       showToast(`KOT Print Error: ${err.message || 'Check printer'}`);
     } finally {
@@ -133,7 +135,7 @@ export default function PrinterCanvas() {
       const totalVal = subtotal + taxVal;
 
       if ((window as any).BilliPoPPrinter?.printCustomerBill) {
-        await printCustomerBillData({
+        const result = await printCustomerBillData({
           storeName: storeName,
           address: address,
           gstNumber: gst,
@@ -157,7 +159,8 @@ export default function PrinterCanvas() {
             { name: "Garlic Naan", quantity: 2, unitPrice: 50.00, price: 50.00, lineTotal: 100.00 }
           ]
         });
-        showToast('Bill printed successfully!');
+        requirePrinterAcceptance(result);
+        showToast('Bill accepted by the print service.');
         return;
       }
 
@@ -191,7 +194,7 @@ export default function PrinterCanvas() {
 
       const payload = new Uint8Array([...baseCmds, ...textBuffer, ...footer]);
       await sendEscPos(payload);
-      showToast('Bill printed successfully!');
+      showToast('Bill sent to the printer.');
     } catch (err: any) {
       showToast(`Bill Print Error: ${err.message || 'Check printer'}`);
     } finally {
@@ -299,7 +302,7 @@ export default function PrinterCanvas() {
                 </span>
               </div>
               <p style={{ margin: 0, fontSize: '0.875rem', color: '#166534', lineHeight: 1.5 }}>
-                Internal high-speed thermal head wired directly to device motherboard. Receipts and KOTs route directly without Bluetooth or Wi-Fi setup.
+                {WIFI_PRINT_UNAVAILABLE}
               </p>
             </div>
           </div>

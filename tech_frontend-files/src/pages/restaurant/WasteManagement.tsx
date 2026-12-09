@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as Icons from 'lucide-react';
 import { apiFetch, fetchInventoryPermissions, makeIdempotencyKey } from '../../api';
 
@@ -119,28 +119,43 @@ export default function WasteManagement() {
     return () => window.removeEventListener('branch_changed', onBranchChange);
   }, []);
 
+  const submission = useRef<{ signature: string; key: string } | null>(null);
+  const submitting = useRef(false);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await apiFetch('/api/inventory/waste', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    if (submitting.current) return;
+    const payload = {
         materialId: Number(form.materialId),
         locationId: Number(form.locationId),
         quantity: Number(form.quantity),
         reason: form.reason,
         notes: form.notes,
-        idempotencyKey: makeIdempotencyKey('waste'),
-      }),
-    });
-    if (res.ok) {
-      notify('Waste logged & stock deducted');
-      setShowModal(false);
-      setForm({ materialId: '', locationId: '', quantity: '', reason: 'SPOILAGE', notes: '' });
-      loadData();
-    } else {
-      const err = await res.json().catch(() => ({}));
-      notify(err.message || 'Failed to record waste', 'error');
+      };
+    const signature = JSON.stringify([localStorage.getItem('activeBranchId'), payload]);
+    if (submission.current?.signature !== signature) {
+      submission.current = { signature, key: makeIdempotencyKey('waste') };
+    }
+    submitting.current = true;
+    try {
+      const res = await apiFetch('/api/inventory/waste', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, idempotencyKey: submission.current.key }),
+      });
+      if (res.ok) {
+        submission.current = null;
+        notify('Waste logged & stock deducted');
+        setShowModal(false);
+        setForm({ materialId: '', locationId: '', quantity: '', reason: 'SPOILAGE', notes: '' });
+        void loadData();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify(err.message || 'Failed to record waste', 'error');
+      }
+    } catch {
+      notify('Could not confirm the save. Retry the same entry to check it safely.', 'error');
+    } finally {
+      submitting.current = false;
     }
   };
 

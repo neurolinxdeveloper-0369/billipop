@@ -1,3 +1,4 @@
+import { RECEIPT_COPY_LABEL } from '../../utils/printTransport';
 import { useState, useEffect } from 'react';
 import { apiFetch } from '../../api';
 import * as Icons from 'lucide-react';
@@ -404,6 +405,7 @@ export default function RestaurantBilling() {
         <div class="receipt-container">
           <div class="header">
             <h1>${printStoreName}</h1>
+            <strong>${RECEIPT_COPY_LABEL}</strong>
             ${printAddress ? `<p class="location">${printAddress}</p>` : ''}
             ${printGst ? `<p class="gst">GSTIN: ${printGst}</p>` : ''}
           </div>
@@ -454,7 +456,11 @@ export default function RestaurantBilling() {
 
     // 1. Android Native BilliPoP Print Spooler (never opens external web browser)
     if ((window as any).BilliPoPPrinter?.printHtml) {
-      (window as any).BilliPoPPrinter.printHtml(html);
+      try {
+        (window as any).BilliPoPPrinter.printHtml(html);
+      } catch {
+        window.alert('The Android print dialog could not open. The receipt copy is still available in Billing.');
+      }
       return;
     }
 
@@ -484,6 +490,7 @@ export default function RestaurantBilling() {
             iframe.contentWindow?.print();
           } catch (e) {
             console.warn('Iframe print error', e);
+            window.alert('The system print dialog could not open.');
           }
         }, 250);
         return;
@@ -501,8 +508,10 @@ export default function RestaurantBilling() {
         printWindow.document.close();
         printWindow.focus();
         setTimeout(() => { printWindow.print(); }, 250);
+        return;
       }
     }
+    window.alert('The system print dialog is unavailable.');
   };
 
   // EOD Calculation Logic (For today's transactions only - exclude Parked draft orders)

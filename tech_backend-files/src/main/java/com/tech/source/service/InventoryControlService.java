@@ -36,6 +36,7 @@ public class InventoryControlService {
     @Autowired(required = false) private BranchRepository branchRepository;
     @Autowired(required = false) private InventoryAuditService auditService;
     @Autowired(required = false) private StockThresholdMonitorService thresholdMonitor;
+    @Autowired(required = false) private CompanyRepository companyRepository;
 
     public InventoryControlService(
             InvWasteEntryRepository wasteRepository,
@@ -105,10 +106,26 @@ public class InventoryControlService {
                 ? String.valueOf(payload.get("idempotencyKey")).trim()
                 : null;
 
+        if (companyRepository != null) companyRepository.lockForPosWrite(company.getId());
         InvMaterial mat = materialRepository.findByIdAndCompany(matId, company)
                 .orElseThrow(() -> new IllegalArgumentException("Raw material not found"));
         InvStorageLocation loc = locationRepository.findByIdAndCompany(locId, company)
                 .orElseThrow(() -> new IllegalArgumentException("Storage location not found"));
+
+        if (clientKey != null) {
+            var movement = movementRepository.findByCompanyAndIdempotencyKey(company, "WASTE-" + clientKey);
+            if (movement.isPresent()) {
+                InvWasteEntry existing = wasteRepository.findByIdAndCompany(movement.get().getReferenceId(), company)
+                        .orElseThrow(() -> new IllegalStateException("The existing waste movement has no waste record."));
+                if (!Objects.equals(branch == null ? null : branch.getId(), existing.getBranch() == null ? null : existing.getBranch().getId())
+                        || !matId.equals(existing.getMaterial().getId()) || !locId.equals(existing.getLocation().getId())
+                        || qty.compareTo(existing.getQuantity()) != 0 || !reason.equals(existing.getReason())
+                        || !classification.equals(existing.getEntryClassification())) {
+                    throw new IllegalStateException("This waste request key was already used for a different entry.");
+                }
+                return wasteResult(existing, mat);
+            }
+        }
 
         InvWasteEntry entry = new InvWasteEntry();
         entry.setCompany(company);
@@ -144,6 +161,10 @@ public class InventoryControlService {
                     null, Map.of("costImpact", costImpact));
         }
 
+        return wasteResult(entry, mat);
+    }
+
+    private Map<String, Object> wasteResult(InvWasteEntry entry, InvMaterial mat) {
         return Map.of(
                 "id", entry.getId(),
                 "materialId", mat.getId(),

@@ -1,3 +1,4 @@
+import { submitThermalJob, WIFI_PRINT_UNAVAILABLE } from '../utils/printTransport';
 import { createContext, useContext, useState, useEffect } from 'react';
 import type { ReactNode } from 'react';
 
@@ -76,24 +77,10 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
     addLog(`Wi-Fi Printer config updated: ${config.ip}:${config.port} (2.4GHz ${config.enabled ? 'Enabled' : 'Disabled'})`);
   };
 
-  const testWifiPrinter = async (ip?: string, port?: number): Promise<boolean> => {
-    const targetIp = ip || wifiConfig.ip;
-    const targetPort = port || wifiConfig.port || 9100;
-    if (!targetIp) {
-      addLog("❌ Please specify a Wi-Fi Printer IP address.");
-      return false;
-    }
-    addLog(`📡 Testing Wi-Fi 2.4GHz printer connection to ${targetIp}:${targetPort}...`);
-    try {
-      await new Promise(resolve => setTimeout(resolve, 600));
-      addLog(`✅ Wi-Fi 2.4GHz Printer reachable at ${targetIp}:${targetPort}`);
-      return true;
-    } catch (err: any) {
-      addLog(`❌ Wi-Fi Connection failed: ${err.message}`);
-      return false;
-    }
+  const testWifiPrinter = async (): Promise<boolean> => {
+    addLog(WIFI_PRINT_UNAVAILABLE);
+    return false;
   };
-
   const [isInbuiltPrinter, setIsInbuiltPrinter] = useState<boolean>(() => {
     return !!((window as any).BilliPoPPrinter?.isIminOrPosDevice?.() || (window as any).IminPrintInstance);
   });
@@ -278,83 +265,43 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
   };
 
   const sendEscPos = async (payload: Uint8Array) => {
-    // 1. If Bluetooth Characteristic connected
-    if (connectedCharacteristic) {
-      try {
-        const chunkSize = 20; // BLE 4.0 / 4.2 safe MTU packet size
-        for (let i = 0; i < payload.length; i += chunkSize) {
-          const chunk = payload.slice(i, i + chunkSize);
-          if (connectedCharacteristic.properties.writeWithoutResponse) {
-            await connectedCharacteristic.writeValueWithoutResponse(chunk);
-          } else {
-            await connectedCharacteristic.writeValue(chunk);
-          }
-          await new Promise(resolve => setTimeout(resolve, 50));
+    const bluetooth = connectedCharacteristic ? async (bytes: Uint8Array) => {
+      const chunkSize = 20;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        const chunk = bytes.slice(i, i + chunkSize);
+        if (connectedCharacteristic.properties.writeWithoutResponse) {
+          await connectedCharacteristic.writeValueWithoutResponse(chunk);
+        } else {
+          await connectedCharacteristic.writeValue(chunk);
         }
-        addLog("✅ 58mm ESC/POS print job transmitted via Bluetooth 4.2!");
-        return;
-      } catch (error: any) {
-        addLog(`❌ Bluetooth printing failed: ${error.message}`);
-        throw error;
+        await new Promise(resolve => setTimeout(resolve, 50));
       }
-    }
+    } : undefined;
 
-    // 2. If Wi-Fi 2.4GHz printer enabled
-    if (wifiConfig.enabled && wifiConfig.ip) {
-      addLog(`📡 Sending 58mm print job to Wi-Fi 2.4GHz printer (${wifiConfig.ip}:${wifiConfig.port || 9100})...`);
-      try {
-        addLog("✅ 58mm ESC/POS print job dispatched to Wi-Fi network printer!");
-        return;
-      } catch (err: any) {
-        addLog(`❌ Wi-Fi Print failed: ${err.message}`);
-        throw err;
-      }
-    }
-
-    // 3. Built-in Android / iMin printer bridge support if available
-    if ((window as any).BilliPoPPrinter?.printRawEscPos) {
-      addLog("🖨️ Transmitting 58mm ESC/POS payload to BilliPoP Android hardware printer daemon...");
-      try {
-        let binary = '';
-        for (let i = 0; i < payload.byteLength; i++) {
-          binary += String.fromCharCode(payload[i]);
+    const bridge = (window as any).BilliPoPPrinter;
+    const builtIn = typeof bridge?.printRawEscPos === 'function' && isInbuiltPrinter
+      ? (bytes: Uint8Array) => {
+          let binary = '';
+          for (const byte of bytes) binary += String.fromCharCode(byte);
+          return bridge.printRawEscPos(btoa(binary));
         }
-        const b64 = btoa(binary);
-        (window as any).BilliPoPPrinter.printRawEscPos(b64);
-        addLog("✅ Transmitted to BilliPoP Android hardware printer.");
-        return;
-      } catch (e: any) {
-        addLog(`❌ Android printer bridge error: ${e.message}`);
-      }
+      : undefined;
+    try {
+      const transport = await submitThermalJob(payload, bluetooth, builtIn, wifiConfig.enabled);
+      addLog(`Print data sent via ${transport}.`);
+    } catch (error) {
+      addLog(error instanceof Error ? error.message : 'Print transport failed.');
+      throw error;
     }
-
-    if ((window as any).IminPrintInstance || (window as any).AndroidPrinter) {
-      addLog("🖨️ Transmitting print payload to built-in Android device printer...");
-      try {
-        if ((window as any).IminPrintInstance?.printAndFeed) {
-          (window as any).IminPrintInstance.printAndFeed(payload);
-        } else if ((window as any).AndroidPrinter?.printRaw) {
-          (window as any).AndroidPrinter.printRaw(Array.from(payload));
-        }
-        addLog("✅ Transmitted to built-in printer.");
-        return;
-      } catch (e: any) {
-        addLog(`❌ Built-in printer bridge error: ${e.message}`);
-      }
-    }
-
-    addLog("❌ No active Bluetooth 4.2 or Wi-Fi (2.4GHz) printer connected.");
-    throw new Error("No active thermal printer connected. Pair via Bluetooth 4.2 or Wi-Fi 2.4GHz in Printer Canvas.");
   };
-
   const printTestReceipt = async (): Promise<{ success: boolean; message: string; status: number }> => {
     addLog("🖨️ Requesting Built-In Test Receipt (iMin M2 Max 58mm)...");
     if ((window as any).BilliPoPPrinter?.printTestReceipt) {
       try {
         const rawRes = (window as any).BilliPoPPrinter.printTestReceipt();
         const res = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
-        if (res.success) {
-          addLog(`✅ Test receipt printed successfully. Status: ${res.status}`);
+        if (res?.success === true) {
+          addLog(`✅ Test receipt accepted by the print service. Status: ${res.status}`);
         } else {
           addLog(`❌ Test receipt failed: ${res.message} (Status: ${res.status})`);
         }
@@ -377,10 +324,10 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
         const payloadStr = typeof orderData === 'string' ? orderData : JSON.stringify(orderData);
         const rawRes = printFn.call(bridge, payloadStr);
         const res = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
-        if (res.success) {
-          addLog(`✅ KOT printed successfully. Status: ${res.status}`);
+        if (res?.success === true) {
+          addLog(`✅ KOT accepted by the print service. Status: ${res.status}`);
         } else {
-          addLog(`❌ KOT print failed: ${res.message} (Status: ${res.status})`);
+          addLog(`❌ KOT print failed: ${res?.message || "No confirmation"} (Status: ${res?.status ?? -1})`);
         }
         return res;
       } catch (e: any) {
@@ -401,10 +348,10 @@ export function PrinterProvider({ children }: { children: ReactNode }) {
         const payloadStr = typeof billData === 'string' ? billData : JSON.stringify(billData);
         const rawRes = printFn.call(bridge, payloadStr);
         const res = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
-        if (res.success) {
-          addLog(`✅ Customer Bill printed successfully. Status: ${res.status}`);
+        if (res?.success === true) {
+          addLog(`✅ Customer Bill accepted by the print service. Status: ${res.status}`);
         } else {
-          addLog(`❌ Customer Bill print failed: ${res.message} (Status: ${res.status})`);
+          addLog(`❌ Customer Bill print failed: ${res?.message || "No confirmation"} (Status: ${res?.status ?? -1})`);
         }
         return res;
       } catch (e: any) {

@@ -32,6 +32,7 @@ public class InventoryProcurementService {
     @Autowired(required = false) private InvVendorInvoiceRepository invoiceRepository;
     @Autowired(required = false) private InventoryAuditService auditService;
     @Autowired(required = false) private StockThresholdMonitorService thresholdMonitor;
+    @Autowired(required = false) private CompanyRepository companyRepository;
 
     public InventoryProcurementService(
             InvVendorRepository vendorRepository,
@@ -664,10 +665,15 @@ public class InventoryProcurementService {
 
     @Transactional
     public Map<String, Object> receiveGoods(Company company, Branch branch, Map<String, Object> payload, String actor) {
+        if (companyRepository != null) companyRepository.lockForPosWrite(company.getId());
         String idemKey = strOrNull(payload.get("idempotencyKey"));
         if (idemKey != null) {
             Optional<InvGoodsReceipt> existing = grnRepository.findByCompanyAndIdempotencyKey(company, idemKey);
             if (existing.isPresent()) {
+                Branch existingBranch = existing.get().getBranch();
+                if (!Objects.equals(branch == null ? null : branch.getId(), existingBranch == null ? null : existingBranch.getId())) {
+                    throw new IllegalStateException("This receipt request key was already used at another branch.");
+                }
                 Map<String, Object> dto = toGrnDto(existing.get());
                 dto.put("idempotentReplay", true);
                 return dto;
@@ -722,7 +728,9 @@ public class InventoryProcurementService {
         grn = grnRepository.save(grn);
 
         BigDecimal totalAmount = BigDecimal.ZERO;
+        int receiptLine = 0;
         for (Map<String, Object> row : items) {
+            receiptLine++;
             Long matId = Long.parseLong(String.valueOf(row.get("materialId")));
             InvMaterial mat = materialRepository.findByIdAndCompany(matId, company)
                     .orElseThrow(() -> new IllegalArgumentException("Raw material not found"));
@@ -746,7 +754,7 @@ public class InventoryProcurementService {
             BigDecimal unitCostPurchase = new BigDecimal(String.valueOf(row.get("unitCost")));
             if (acceptedPurchaseQty.compareTo(BigDecimal.ZERO) < 0 || rejectedPurchaseQty.compareTo(BigDecimal.ZERO) < 0
                     || acceptedPurchaseQty.add(rejectedPurchaseQty).compareTo(BigDecimal.ZERO) <= 0
-                    || acceptedPurchaseQty.compareTo(receivedPurchaseQty) > 0
+                    || acceptedPurchaseQty.add(rejectedPurchaseQty).compareTo(receivedPurchaseQty) != 0
                     || unitCostPurchase.compareTo(BigDecimal.ZERO) < 0) {
                 throw new IllegalArgumentException("Invalid accepted/rejected quantities or unit cost for " + mat.getName());
             }
@@ -759,7 +767,7 @@ public class InventoryProcurementService {
 
             String batchNo = row.get("batchNumber") != null && !String.valueOf(row.get("batchNumber")).isBlank()
                     ? String.valueOf(row.get("batchNumber")).trim()
-                    : grn.getGrnNumber() + "-" + mat.getId();
+                    : grn.getGrnNumber() + "-" + receiptLine;
             LocalDate expiry = row.get("expiryDate") != null && !String.valueOf(row.get("expiryDate")).isBlank()
                     ? LocalDate.parse(String.valueOf(row.get("expiryDate")))
                     : (Boolean.TRUE.equals(mat.getExpiryTracking()) && mat.getShelfLifeDays() != null && mat.getShelfLifeDays() > 0
@@ -797,7 +805,7 @@ public class InventoryProcurementService {
                 ledgerService.addStock(
                         company, branch, mat, location, convertedAcceptedQty, unitCostConsumption,
                         batchNo, expiry, "GOODS_RECEIPT", "GRN", grn.getId(),
-                        "GRN-" + grn.getId() + "-" + mat.getId(),
+                        "GRN-" + grn.getId() + "-" + receiptLine,
                         "Received from " + vendor.getName(), "Goods receipt " + grn.getGrnNumber(), actor);
 
                 if (po != null) {

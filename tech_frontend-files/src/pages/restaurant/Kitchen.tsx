@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { apiFetch } from '../../api';
 import * as Icons from 'lucide-react';
 import { parseUtcDate, formatISTTime, getElapsedMinutesIST } from '../../utils/dateUtils';
@@ -29,6 +29,7 @@ interface CustomerOrder {
   orderType: string;
   status: string;
   kitchenStatus?: string;
+  kitchenRevision?: number;
   deliveryStatus?: string;
   customerName?: string;
   customerPhone?: string;
@@ -44,6 +45,9 @@ interface CustomerOrder {
   items?: OrderItem[];
 }
 
+const isKitchenTicket = (order: CustomerOrder) =>
+  !['cancelled', 'voided', 'refunded', 'parked'].includes(order.status?.toLowerCase());
+
 export default function KitchenDisplay() {
   const [allOrders, setAllOrders] = useState<CustomerOrder[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -54,7 +58,10 @@ export default function KitchenDisplay() {
   const [updatingOrderId, setUpdatingOrderId] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
-  const [, setTicker] = useState<number>(Date.now());
+  const [ticker, setTicker] = useState<number>(Date.now());
+  const [lastSync, setLastSync] = useState<number | null>(null);
+  const syncRequest = useRef(0);
+  const ticketsStale = lastSync === null || ticker - lastSync > 25000;
 
   // Parse date safely using centralized UTC parser
   const parseOrderDate = (dateVal: any): Date => {
@@ -82,6 +89,7 @@ export default function KitchenDisplay() {
   };
 
   const fetchOrders = useCallback(async (isManual: boolean = false) => {
+    const request = ++syncRequest.current;
     if (isManual) setIsRefreshing(true);
     try {
       const res = await apiFetch('https://api.rollintechno.in/api/pos/orders/all');
@@ -94,15 +102,17 @@ export default function KitchenDisplay() {
         throw new Error(errText);
       }
       const data = await res.json();
-      if (Array.isArray(data)) {
-        setAllOrders(data);
-        setErrorMessage(null);
-      } else {
-        setAllOrders([]);
-      }
+      if (!Array.isArray(data)) throw new Error('The server did not return a ticket list.');
+      if (request !== syncRequest.current) return;
+      setAllOrders(data);
+      setLastSync(Date.now());
+      setErrorMessage(null);
     } catch (err: any) {
       console.error('Error fetching kitchen orders:', err);
-      setErrorMessage(`Failed to sync orders with server: ${err.message || 'Network error'}`);
+      if (request === syncRequest.current) {
+        setLastSync(null);
+        setErrorMessage(`Failed to sync orders with server: ${err.message || 'Network error'}`);
+      }
     } finally {
       setIsLoading(false);
       if (isManual) setIsRefreshing(false);
@@ -120,10 +130,10 @@ export default function KitchenDisplay() {
       }, 8000);
     }
 
-    // Live elapsed time tick every 30s
+    // Keep freshness current even when auto-refresh is paused.
     const tickInterval = setInterval(() => {
       setTicker(Date.now());
-    }, 30000);
+    }, 1000);
 
     // Listen to local POS order placement event
     const handleLocalOrder = () => {
@@ -132,6 +142,12 @@ export default function KitchenDisplay() {
     window.addEventListener('billipop_order_placed', handleLocalOrder);
     window.addEventListener('neurolinx_order_placed', handleLocalOrder);
     window.addEventListener('storage', handleLocalOrder);
+    const changeBranch = () => {
+      setAllOrders([]);
+      setLastSync(null);
+      fetchOrders(false);
+    };
+    window.addEventListener('branch_changed', changeBranch);
 
     return () => {
       if (interval) clearInterval(interval);
@@ -139,6 +155,7 @@ export default function KitchenDisplay() {
       window.removeEventListener('billipop_order_placed', handleLocalOrder);
       window.removeEventListener('neurolinx_order_placed', handleLocalOrder);
       window.removeEventListener('storage', handleLocalOrder);
+      window.removeEventListener('branch_changed', changeBranch);
     };
   }, [autoRefresh, fetchOrders]);
 
@@ -169,6 +186,7 @@ export default function KitchenDisplay() {
 
   // Update order kitchen status with strict server verification
   const updateKitchenStatus = async (order: CustomerOrder, nextStatus: string) => {
+    if (ticketsStale || updatingOrderId !== null) return;
     setUpdatingOrderId(order.id);
     setErrorMessage(null);
 
@@ -176,9 +194,14 @@ export default function KitchenDisplay() {
       const res = await apiFetch(`https://api.rollintechno.in/api/pos/orders/${order.id}/kitchen-status`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kitchenStatus: nextStatus })
+        body: JSON.stringify({ kitchenStatus: nextStatus, expectedRevision: order.kitchenRevision ?? 0 })
       });
 
+      if (res.status === 409) {
+        await fetchOrders(false);
+        setErrorMessage('The ticket changed on another terminal. Review the refreshed ticket before updating it.');
+        return;
+      }
       if (!res.ok) {
         let errText = `Server returned HTTP ${res.status}`;
         try {
@@ -196,7 +219,8 @@ export default function KitchenDisplay() {
       await fetchOrders(false);
     } catch (err: any) {
       console.error('Failed to update kitchen status:', err);
-      setErrorMessage(`Failed to update status to ${nextStatus}: ${err.message || 'Network error'}. Changes were NOT saved to server.`);
+      await fetchOrders(false);
+      setErrorMessage(`Could not confirm the update to ${nextStatus}: ${err.message || 'Network error'}. Check the current ticket before retrying.`);
     } finally {
       setUpdatingOrderId(null);
     }
@@ -293,7 +317,7 @@ export default function KitchenDisplay() {
     let active = 0;
 
     allOrders.forEach(o => {
-      if (o.status === 'Cancelled') return;
+      if (!isKitchenTicket(o)) return;
       const ks = (o.kitchenStatus || 'Pending').toLowerCase();
       if (ks === 'pending') {
         pending++;
@@ -318,12 +342,12 @@ export default function KitchenDisplay() {
       preparing,
       ready,
       completed,
-      all: allOrders.length
+      all: active + completed,
     };
   }, [allOrders]);
 
   const displayOrders = useMemo(() => {
-    let list = allOrders.filter(o => o.status !== 'Cancelled');
+    let list = allOrders.filter(isKitchenTicket);
 
     if (activeTab === 'active') {
       list = list.filter(o => {
@@ -677,6 +701,9 @@ export default function KitchenDisplay() {
                       }}>
                         {theme.title}
                       </span>
+                      <span style={{ fontSize: '0.75rem', fontWeight: 700 }}>
+                        {ticketsStale ? 'Stale · refresh required' : (order.kitchenStatus || 'Pending').toLowerCase() === 'pending' ? 'New' : 'Acknowledged'}
+                      </span>
                       {order.orderType === 'Delivery' && (
                         <span style={{
                           padding: '0.2rem 0.5rem',
@@ -860,7 +887,7 @@ export default function KitchenDisplay() {
                   {theme.nextStatus && (
                     <button
                       onClick={() => updateKitchenStatus(order, theme.nextStatus!)}
-                      disabled={isOrderUpdating}
+                      disabled={ticketsStale || updatingOrderId !== null}
                       style={{
                         width: '100%',
                         padding: '0.7rem',
@@ -898,7 +925,7 @@ export default function KitchenDisplay() {
                   {theme.prevStatus && (
                     <button
                       onClick={() => updateKitchenStatus(order, theme.prevStatus!)}
-                      disabled={isOrderUpdating}
+                      disabled={ticketsStale || updatingOrderId !== null}
                       style={{
                         width: '100%',
                         padding: '0.45rem',

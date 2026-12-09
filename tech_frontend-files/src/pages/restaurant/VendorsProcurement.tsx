@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as Icons from 'lucide-react';
 import { apiFetch, fetchInventoryPermissions, makeIdempotencyKey } from '../../api';
 
@@ -378,17 +378,18 @@ export default function VendorsProcurement() {
     setShowGrnModal(true);
   };
 
+  const submission = useRef<{ signature: string; key: string } | null>(null);
+  const submitting = useRef(false);
+
   const receiveGoods = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await apiFetch('/api/inventory/procurement/goods-receipts', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    if (submitting.current) return;
+    const payload = {
         purchaseOrderId: grnForm.purchaseOrderId ? Number(grnForm.purchaseOrderId) : null,
         vendorInvoiceId: grnForm.vendorInvoiceId ? Number(grnForm.vendorInvoiceId) : null,
         invoiceNumber: grnForm.invoiceNumber || null,
         vendorId: Number(grnForm.vendorId),
         locationId: Number(grnForm.locationId),
-        idempotencyKey: makeIdempotencyKey('grn'),
         items: grnForm.items.map(i => ({
           materialId: Number(i.materialId),
           receivedQty: Number(i.receivedQty || 0),
@@ -399,10 +400,31 @@ export default function VendorsProcurement() {
           unitCost: Number(i.unitCost || 0),
           expiryDate: i.expiryDate || null,
         })),
-      }),
-    });
-    if (res.ok) { notify('Goods physically received & accepted stock updated'); setShowGrnModal(false); loadData(); }
-    else { const err = await res.json().catch(() => ({})); notify(err.message || 'Goods receipt failed', 'error'); }
+      };
+    const signature = JSON.stringify([localStorage.getItem('activeBranchId'), payload]);
+    if (submission.current?.signature !== signature) {
+      submission.current = { signature, key: makeIdempotencyKey('grn') };
+    }
+    submitting.current = true;
+    try {
+      const res = await apiFetch('/api/inventory/procurement/goods-receipts', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, idempotencyKey: submission.current.key }),
+      });
+      if (res.ok) {
+        submission.current = null;
+        notify('Goods physically received & accepted stock updated');
+        setShowGrnModal(false);
+        void loadData();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify(err.message || 'Goods receipt failed', 'error');
+      }
+    } catch {
+      notify('Could not confirm the save. Retry the same entry to check it safely.', 'error');
+    } finally {
+      submitting.current = false;
+    }
   };
 
   const handleUploadInvoice = async (e: React.FormEvent) => {

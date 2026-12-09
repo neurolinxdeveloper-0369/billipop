@@ -1,3 +1,4 @@
+import { RECEIPT_COPY_LABEL, requirePrinterAcceptance } from '../../utils/printTransport';
 import { useState, useEffect } from 'react';
 import { apiFetch } from '../../api';
 import * as Icons from 'lucide-react';
@@ -338,6 +339,7 @@ export default function Reports() {
         <div class="receipt-container">
           <div class="header">
             <h1>${printStoreName}</h1>
+            <strong>${RECEIPT_COPY_LABEL}</strong>
             ${printAddress ? `<div class="location">${printAddress}</div>` : ''}
             ${printGst ? `<div class="gst">GSTIN: ${printGst}</div>` : ''}
           </div>
@@ -404,11 +406,12 @@ export default function Reports() {
     try {
       const bridge = (window as any).BilliPoPPrinter;
       if (bridge?.printBill || bridge?.printCustomerBill) {
-        bridge.printBill(JSON.stringify({
+        const printBill = bridge.printBill || bridge.printCustomerBill;
+        requirePrinterAcceptance(printBill.call(bridge, JSON.stringify({
           storeName: printStoreName,
           address: printAddress,
           gstNumber: printGst,
-          billNo: order.orderNumber,
+          billNo: `${RECEIPT_COPY_LABEL} · ${order.orderNumber}`,
           dateTime: formatISTReceiptDateTime(order.isoDate || order.createdAt),
           currency: printCurrency,
           subtotal: subtotalCalc,
@@ -425,10 +428,13 @@ export default function Reports() {
             quantity: it.quantity || 1,
             price: it.price || 0
           }))
-        }));
+        })));
         return;
       }
-    } catch (e) {}
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "The print service rejected the copy.");
+      return;
+    }
 
     // 2. Standard Web iframe print
     const printFrame = document.createElement('iframe');
