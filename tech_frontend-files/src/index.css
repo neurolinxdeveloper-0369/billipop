@@ -32,10 +32,10 @@ body {
    ========================================================================== */
 
 .app-sidebar {
-  width: 250px;
-  background-color: white;
+  width: 280px;
+  background-color: #f59b3d;
   box-shadow: 4px 0 15px rgba(0, 0, 0, 0.05);
-  color: #374151;
+  color: #111111;
   display: flex;
   flex-direction: column;
   z-index: 50;
@@ -67,7 +67,7 @@ body {
     top: 0;
     bottom: 0;
     left: 0;
-    width: 280px;
+    width: min(300px, 82vw);
     max-width: 82vw;
     height: 100vh;
     z-index: 1000;
@@ -442,4 +442,45 @@ body {
     transform: translateY(0);
     opacity: 1;
   }
+}
+
+@media (min-width: 1024px) and (max-width: 1199px) {
+  .app-sidebar { width: 240px; }
+}
+
+.app-sidebar .sidebar-brand {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.18);
+}
+
+.sidebar-link,
+.sidebar-sublink {
+  color: inherit;
+  text-decoration: none;
+  border-radius: 8px;
+  transition: background-color 150ms ease;
+}
+
+.sidebar-link {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  padding: .7rem .75rem;
+  font-weight: 600;
+}
+
+.sidebar-sublink {
+  display: block;
+  padding: .45rem .75rem;
+  font-size: .85rem;
+}
+
+.sidebar-link:hover,
+.sidebar-sublink:hover {
+  background: rgba(255, 255, 255, 0.32);
+}
+
+.sidebar-link.is-active,
+.sidebar-sublink.is-active {
+  background: #ffe2be;
+  font-weight: 700;
 }

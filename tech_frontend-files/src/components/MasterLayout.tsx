@@ -320,14 +320,14 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
 
       {/* Sidebar Drawer */}
       <aside className={`app-sidebar ${isMobileMenuOpen ? 'open' : ''}`}>
-        <div style={{ height: '80px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 1.25rem', borderBottom: '1px solid #f1f5f9', boxSizing: 'border-box' }}>
+        <div className="sidebar-brand" style={{ height: '80px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 1.25rem', boxSizing: 'border-box' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <img src="/billipop_logo.jpg" alt="BilliPoP Logo" style={{ width: '42px', height: '42px', borderRadius: '50%', objectFit: 'cover', boxShadow: '0 2px 8px rgba(232, 130, 25, 0.25)' }} />
             <div style={{ display: 'flex', flexDirection: 'column' }}>
               <div style={{ fontSize: '1.35rem', fontWeight: 800, letterSpacing: '-0.02em', lineHeight: 1.1 }}>
-                <span style={{ color: '#E88219' }}>Billi</span><span style={{ color: '#1e293b' }}>PoP</span>
+                BilliPoP
               </div>
-              <span style={{ fontSize: '0.62rem', fontWeight: 600, color: '#E88219', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+              <span style={{ fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
                 Every Bill A Little Easier
               </span>
             </div>
@@ -370,11 +370,11 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
             const isExpanded = !!expanded[menu.id] || (isInventory && INVENTORY_SUB_ROUTES.includes(location.pathname));
 
             const isParentActive = location.pathname === menu.route || allChildItems.some(c => location.pathname === c.route);
-            
+
             return (
               <div key={menu.id || index}>
                 <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
-                  <Link 
+                  <Link
                     to={menu.route && menu.route !== '#' ? menu.route : '#'}
                     onClick={(e) => {
                       if (!menu.route || menu.route === '#') {
@@ -388,27 +388,14 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                         setIsMobileMenuOpen(false);
                       }
                     }}
-                    style={{ 
-                      flex: 1,
-                      display: 'flex', alignItems: 'center', justifyContent: 'space-between', 
-                      padding: '0.7rem 0.75rem', color: isParentActive ? '#E88219' : '#475569', textDecoration: 'none', 
-                      borderRadius: '8px', fontWeight: isParentActive ? '700' : '500',
-                      backgroundColor: (location.pathname === menu.route) ? '#FFF7ED' : 'transparent',
-                      transition: 'background-color 0.15s ease'
-                    }}
-                    onMouseOver={e => { e.currentTarget.style.backgroundColor = '#FFF7ED'; e.currentTarget.style.color = '#E88219'; }}
-                    onMouseOut={e => { 
-                      if (location.pathname !== menu.route) {
-                        e.currentTarget.style.backgroundColor = 'transparent'; 
-                        e.currentTarget.style.color = isParentActive ? '#E88219' : '#475569'; 
-                      }
-                    }}
+                    className={isParentActive ? 'sidebar-link is-active' : 'sidebar-link'}
+                    aria-current={location.pathname === menu.route ? 'page' : undefined}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                       {renderIcon(menu.icon, menu.name)}
                       <span>{menu.name === 'Reports' ? 'Reports (CSV)' : menu.name}</span>
                       {hasChildren && (
-                        <span style={{ backgroundColor: isParentActive ? '#FFEDD5' : '#e2e8f0', color: isParentActive ? '#C26508' : '#64748b', padding: '0.1rem 0.5rem', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
+                        <span style={{ backgroundColor: 'rgba(255, 255, 255, 0.42)', padding: '0.1rem 0.5rem', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
                           {allChildItems.length}
                         </span>
                       )}
@@ -427,12 +414,13 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                         border: 'none',
                         cursor: 'pointer',
                         padding: '0.7rem 0.5rem',
-                        color: isParentActive ? '#E88219' : '#94a3b8',
+                        color: 'inherit',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         borderRadius: '6px'
                       }}
+                      aria-expanded={isExpanded}
                       title={isExpanded ? 'Collapse submodules' : 'Expand submodules'}
                     >
                       {isExpanded ? <Icons.ChevronDown size={16} /> : <Icons.ChevronRight size={16} />}
@@ -441,7 +429,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                 </div>
 
                 {hasChildren && isExpanded && (
-                  <div style={{ display: 'flex', flexDirection: 'column', marginLeft: '1.25rem', marginTop: '0.2rem', marginBottom: '0.35rem', borderLeft: '2px solid #FED7AA', paddingLeft: '0.6rem', gap: '0.2rem' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', marginLeft: '1.25rem', marginTop: '0.2rem', marginBottom: '0.35rem', borderLeft: '2px solid rgba(0, 0, 0, 0.25)', paddingLeft: '0.6rem', gap: '0.2rem' }}>
                     {allChildItems.map((child: any, cIdx: number) => {
                       const isChildActive = location.pathname === child.route;
                       return (
@@ -449,20 +437,8 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                           key={child.id || cIdx}
                           to={child.route}
                           onClick={() => setIsMobileMenuOpen(false)}
-                          style={{ 
-                            display: 'block', padding: '0.45rem 0.75rem', color: isChildActive ? '#E88219' : '#64748b', 
-                            textDecoration: 'none', borderRadius: '6px', fontSize: '0.85rem',
-                            fontWeight: isChildActive ? 700 : 400,
-                            backgroundColor: isChildActive ? '#FFF7ED' : 'transparent',
-                            transition: 'background-color 0.15s ease'
-                          }}
-                          onMouseOver={e => { e.currentTarget.style.backgroundColor = '#FFF7ED'; e.currentTarget.style.color = '#E88219'; }}
-                          onMouseOut={e => { 
-                            if (!isChildActive) {
-                              e.currentTarget.style.backgroundColor = 'transparent'; 
-                              e.currentTarget.style.color = '#64748b'; 
-                            }
-                          }}
+                          className={isChildActive ? 'sidebar-sublink is-active' : 'sidebar-sublink'}
+                          aria-current={isChildActive ? 'page' : undefined}
                         >
                           {child.name}
                         </Link>
