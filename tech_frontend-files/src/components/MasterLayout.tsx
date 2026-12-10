@@ -309,7 +309,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
     .sort((a, b) => getMenuOrderIndex(a) - getMenuOrderIndex(b));
 
   return (
-    <div style={{ display: 'flex', height: '100vh', width: '100vw', backgroundColor: '#f9fafb', overflow: 'hidden' }}>
+    <div className="app-shell" style={{ display: 'flex', height: '100vh', width: '100vw', overflow: 'hidden' }}>
       {/* Mobile Drawer Backdrop */}
       {isMobileMenuOpen && (
         <div 

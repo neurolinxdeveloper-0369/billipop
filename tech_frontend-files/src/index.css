@@ -31,6 +31,11 @@ body {
    Responsive Sidebar & Mobile Drawer Styles (Tablet & Mobile "Tab Model")
    ========================================================================== */
 
+.app-shell {
+  --app-peach: #ffe2be;
+  background-color: var(--app-peach);
+}
+
 .app-sidebar {
   width: 280px;
   background-color: #f59b3d;
@@ -481,6 +486,6 @@ body {
 
 .sidebar-link.is-active,
 .sidebar-sublink.is-active {
-  background: #ffe2be;
+  background: var(--app-peach);
   font-weight: 700;
 }
