@@ -32,8 +32,8 @@ body {
    ========================================================================== */
 
 .app-shell {
-  --app-peach: #ffe2be;
-  background-color: var(--app-peach);
+  --app-surface: #f7f3e9;
+  background-color: var(--app-surface);
 }
 
 .app-sidebar {
@@ -486,6 +486,6 @@ body {
 
 .sidebar-link.is-active,
 .sidebar-sublink.is-active {
-  background: var(--app-peach);
+  background: #ffe2be;
   font-weight: 700;
 }

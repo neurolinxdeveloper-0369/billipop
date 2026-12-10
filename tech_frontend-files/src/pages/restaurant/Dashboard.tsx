@@ -491,7 +491,7 @@ export default function Dashboard() {
         <div
           className="dashboard-kpi-card"
           style={{
-            backgroundColor: 'white',
+            backgroundColor: 'var(--app-surface)',
             borderRadius: '16px',
             padding: '1.5rem',
             border: '1px solid #f1f5f9',
@@ -535,7 +535,7 @@ export default function Dashboard() {
         <div
           className="dashboard-kpi-card"
           style={{
-            backgroundColor: 'white',
+            backgroundColor: 'var(--app-surface)',
             borderRadius: '16px',
             padding: '1.5rem',
             border: '1px solid #f1f5f9',
@@ -578,7 +578,7 @@ export default function Dashboard() {
         <div
           className="dashboard-kpi-card"
           style={{
-            backgroundColor: 'white',
+            backgroundColor: 'var(--app-surface)',
             borderRadius: '16px',
             padding: '1.5rem',
             border: '1px solid #f1f5f9',
@@ -638,7 +638,7 @@ export default function Dashboard() {
         <div
           className="dashboard-kpi-card"
           style={{
-            backgroundColor: 'white',
+            backgroundColor: 'var(--app-surface)',
             borderRadius: '16px',
             padding: '1.5rem',
             border: '1px solid #f1f5f9',
@@ -682,7 +682,7 @@ export default function Dashboard() {
 
       {/* Top Selling Items (Hidden on Mobile, Tablet & Android) */}
       <div className="hide-on-mobile-tab" style={{ marginTop: '1.5rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1.5rem' }}>
-        <div style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '1.5rem', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05), 0 2px 4px -1px rgba(0,0,0,0.03)', border: '1px solid #f1f5f9' }}>
+        <div style={{ backgroundColor: 'var(--app-surface)', borderRadius: '16px', padding: '1.5rem', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05), 0 2px 4px -1px rgba(0,0,0,0.03)', border: '1px solid #f1f5f9' }}>
           <h3 style={{ margin: '0 0 1rem 0', fontSize: '1.125rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <TrendingUp size={20} color="#3b82f6" /> Top Selling Items
           </h3>
@@ -702,7 +702,7 @@ export default function Dashboard() {
       <div
         className="dashboard-weekly-chart-full"
         style={{
-          backgroundColor: 'white',
+          backgroundColor: 'var(--app-surface)',
           borderRadius: '18px',
           padding: '1.75rem',
           border: '1px solid #f1f5f9',
@@ -816,7 +816,7 @@ export default function Dashboard() {
       {/* Recent Orders Section */}
       <div
         style={{
-          backgroundColor: 'white',
+          backgroundColor: 'var(--app-surface)',
           borderRadius: '18px',
           border: '1px solid #f1f5f9',
           boxShadow: '0 4px 6px -1px rgba(0,0,0,0.03), 0 2px 4px -2px rgba(0,0,0,0.02)',
