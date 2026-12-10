@@ -87,6 +87,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
   const [showBranchMenu, setShowBranchMenu] = useState(false);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showAccountSettings, setShowAccountSettings] = useState(false);
+  const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   const navigate = useNavigate();
@@ -319,7 +320,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
       )}
 
       {/* Sidebar Drawer */}
-      <aside className={`app-sidebar ${isMobileMenuOpen ? 'open' : ''}`}>
+      <aside id="app-sidebar" className={`app-sidebar ${isDesktopSidebarOpen ? '' : 'is-collapsed'} ${isMobileMenuOpen ? 'open' : ''}`}>
         <div className="sidebar-brand" style={{ height: '80px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 1.25rem', boxSizing: 'border-box' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <img src="/billipop_logo.jpg" alt="BilliPoP Logo" style={{ width: '42px', height: '42px', borderRadius: '50%', objectFit: 'cover', boxShadow: '0 2px 8px rgba(232, 130, 25, 0.25)' }} />
@@ -464,6 +465,18 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
               onClick={() => setIsMobileMenuOpen(prev => !prev)}
               title="Toggle Menu"
               aria-label="Open navigation menu"
+            >
+              <Icons.Menu size={22} />
+            </button>
+
+            <button
+              type="button"
+              className="hamburger-btn desktop-sidebar-toggle"
+              onClick={() => setIsDesktopSidebarOpen(open => !open)}
+              aria-controls="app-sidebar"
+              aria-expanded={isDesktopSidebarOpen}
+              aria-label={isDesktopSidebarOpen ? 'Collapse sidebar' : 'Expand sidebar'}
+              title={isDesktopSidebarOpen ? 'Collapse sidebar' : 'Expand sidebar'}
             >
               <Icons.Menu size={22} />
             </button>

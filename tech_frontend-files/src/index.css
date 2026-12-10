@@ -48,11 +48,17 @@ body {
   transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.28s ease;
 }
 
-/* Desktop: persistent sidebar */
+/* Desktop sidebar */
 @media (min-width: 1024px) {
   .app-sidebar {
     position: relative;
     transform: none !important;
+  }
+  .app-sidebar.is-collapsed {
+    display: none;
+  }
+  .hamburger-btn.desktop-sidebar-toggle {
+    display: flex !important;
   }
   .hamburger-btn {
     display: none !important;
@@ -86,6 +92,10 @@ body {
 
   .hamburger-btn {
     display: flex !important;
+  }
+
+  .hamburger-btn.desktop-sidebar-toggle {
+    display: none !important;
   }
 
   .sidebar-close-btn {
