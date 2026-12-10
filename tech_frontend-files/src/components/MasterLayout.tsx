@@ -324,7 +324,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
         <div className="sidebar-brand" style={{ height: '80px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 1.25rem', boxSizing: 'border-box' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <img src="/billipop_logo.jpg" alt="BilliPoP Logo" style={{ width: '42px', height: '42px', borderRadius: '50%', objectFit: 'cover', boxShadow: '0 2px 8px rgba(232, 130, 25, 0.25)' }} />
-            <div style={{ display: 'flex', flexDirection: 'column' }}>
+            <div className="sidebar-brand-text" style={{ display: 'flex', flexDirection: 'column' }}>
               <div style={{ fontSize: '1.35rem', fontWeight: 800, letterSpacing: '-0.02em', lineHeight: 1.1 }}>
                 BilliPoP
               </div>
@@ -346,7 +346,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
           </button>
         </div>
 
-        <nav style={{ flex: 1, padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', overflowY: 'auto' }}>
+        <nav className="sidebar-nav" aria-label="Main navigation" style={{ flex: 1, padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', overflowY: 'auto' }}>
           {parentMenus.map((menu, index) => {
             const isInventory = menu.name === 'Inventory' || (menu.route === '/res-inventory' && (!menu.parentId || menu.parentId === 0)) || (menu.route === '#' && menu.name === 'Inventory');
 
@@ -368,6 +368,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
             }
 
             const hasChildren = allChildItems.length > 0;
+            const menuLabel = menu.name === 'Reports' ? 'Reports (CSV)' : menu.name;
             const isExpanded = !!expanded[menu.id] || (isInventory && INVENTORY_SUB_ROUTES.includes(location.pathname));
 
             const isParentActive = location.pathname === menu.route || allChildItems.some(c => location.pathname === c.route);
@@ -380,7 +381,12 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                     onClick={(e) => {
                       if (!menu.route || menu.route === '#') {
                         e.preventDefault();
-                        toggleExpand(menu.id);
+                        if (!isDesktopSidebarOpen && window.matchMedia('(min-width: 1024px)').matches) {
+                          setIsDesktopSidebarOpen(true);
+                          setExpanded(prev => ({ ...prev, [menu.id]: true }));
+                        } else {
+                          toggleExpand(menu.id);
+                        }
                       } else if (hasChildren) {
                         // Expand children accordion when clicking the menu
                         setExpanded(prev => ({ ...prev, [menu.id]: true }));
@@ -390,11 +396,13 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                       }
                     }}
                     className={isParentActive ? 'sidebar-link is-active' : 'sidebar-link'}
+                    aria-label={menuLabel}
+                    title={menuLabel}
                     aria-current={location.pathname === menu.route ? 'page' : undefined}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                       {renderIcon(menu.icon, menu.name)}
-                      <span>{menu.name === 'Reports' ? 'Reports (CSV)' : menu.name}</span>
+                      <span>{menuLabel}</span>
                       {hasChildren && (
                         <span style={{ backgroundColor: 'rgba(255, 255, 255, 0.42)', padding: '0.1rem 0.5rem', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
                           {allChildItems.length}
@@ -421,6 +429,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                         justifyContent: 'center',
                         borderRadius: '6px'
                       }}
+                      className="sidebar-submenu-toggle"
                       aria-expanded={isExpanded}
                       title={isExpanded ? 'Collapse submodules' : 'Expand submodules'}
                     >
@@ -430,7 +439,7 @@ export default function MasterLayout({ initialMenus }: { initialMenus?: any[] } 
                 </div>
 
                 {hasChildren && isExpanded && (
-                  <div style={{ display: 'flex', flexDirection: 'column', marginLeft: '1.25rem', marginTop: '0.2rem', marginBottom: '0.35rem', borderLeft: '2px solid rgba(0, 0, 0, 0.25)', paddingLeft: '0.6rem', gap: '0.2rem' }}>
+                  <div className="sidebar-submenu" style={{ display: 'flex', flexDirection: 'column', marginLeft: '1.25rem', marginTop: '0.2rem', marginBottom: '0.35rem', borderLeft: '2px solid rgba(0, 0, 0, 0.25)', paddingLeft: '0.6rem', gap: '0.2rem' }}>
                     {allChildItems.map((child: any, cIdx: number) => {
                       const isChildActive = location.pathname === child.route;
                       return (

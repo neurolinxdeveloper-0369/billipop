@@ -55,7 +55,25 @@ body {
     transform: none !important;
   }
   .app-sidebar.is-collapsed {
-    display: none;
+    width: 64px;
+  }
+  .app-sidebar.is-collapsed .sidebar-brand {
+    justify-content: center !important;
+    padding-inline: 0 !important;
+  }
+  .app-sidebar.is-collapsed .sidebar-nav {
+    padding-inline: 8px !important;
+  }
+  .app-sidebar.is-collapsed .sidebar-link {
+    justify-content: center;
+    padding-inline: 0;
+    min-height: 44px;
+  }
+  .app-sidebar.is-collapsed .sidebar-brand-text,
+  .app-sidebar.is-collapsed .sidebar-link span,
+  .app-sidebar.is-collapsed .sidebar-submenu-toggle,
+  .app-sidebar.is-collapsed .sidebar-submenu {
+    display: none !important;
   }
   .hamburger-btn.desktop-sidebar-toggle {
     display: flex !important;
